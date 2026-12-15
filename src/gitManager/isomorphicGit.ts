@@ -14,7 +14,13 @@ import type {
 import git, { Errors, readBlob } from "isomorphic-git";
 import { GitIndexManager } from "isomorphic-git/managers";
 import { FileSystem } from "isomorphic-git/models";
-import { normalizePath, Notice, requestUrl } from "obsidian";
+import {
+    normalizePath,
+    Notice,
+    requestUrl,
+    type RequestUrlParam,
+    type RequestUrlResponse,
+} from "obsidian";
 import type ObsidianGit from "../main";
 import type {
     BranchInfo,
@@ -74,8 +80,72 @@ export class IsomorphicGit extends GitManager {
     private readonly noticeLength = 999_999;
     private readonly fs = new MyAdapter(this.app.vault, this.plugin);
 
+    private readonly lifetime = new AbortController();
+
     constructor(plugin: ObsidianGit) {
         super(plugin);
+    }
+
+    override unload(): void {
+        this.lifetime.abort();
+    }
+
+    // requestUrl has no abort signal. Only abandon the HTTP response, never a
+    // Git operation that might still write the index, refs or working tree.
+    private async requestWithTimeout(
+        options: RequestUrlParam
+    ): Promise<RequestUrlResponse> {
+        const { signal } = this.lifetime;
+        if (signal.aborted) throw new Errors.UserCanceledError();
+        const seconds = this.plugin.settings.mobileRequestTimeout;
+        const doc = activeDocument;
+        const deadline = Date.now() + seconds * 1000;
+        let stop!: (error: Error) => void;
+        const stopped = new Promise<never>((_, reject) => {
+            stop = reject;
+        });
+        const cancel = () => stop(new Errors.UserCanceledError());
+        const timeoutError = () => {
+            const advice =
+                options.method === "POST" &&
+                options.url.endsWith("/git-receive-pack")
+                    ? "The push may have succeeded. Fetch before retrying."
+                    : "Check the connection or increase the mobile HTTP request timeout.";
+            return new Error(
+                `Git HTTP request timed out after ${seconds}s. ${advice}`
+            );
+        };
+        // WebView timers may be suspended while the phone is locked.
+        let timer: number | undefined;
+        const schedule = () => {
+            window.clearTimeout(timer);
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) stop(timeoutError());
+            else
+                timer = window.setTimeout(
+                    schedule,
+                    Math.min(remaining, 2147483647)
+                );
+        };
+        const onVisibilityChange = () => {
+            if (doc.visibilityState === "visible") schedule();
+        };
+        signal.addEventListener("abort", cancel, { once: true });
+        if (seconds > 0) {
+            schedule();
+            doc.addEventListener("visibilitychange", onVisibilityChange);
+        }
+        try {
+            const response = await Promise.race([requestUrl(options), stopped]);
+            if (signal.aborted) throw new Errors.UserCanceledError();
+            // The response can arrive before either callback on wake.
+            if (seconds > 0 && Date.now() >= deadline) throw timeoutError();
+            return response;
+        } finally {
+            window.clearTimeout(timer);
+            doc.removeEventListener("visibilitychange", onVisibilityChange);
+            signal.removeEventListener("abort", cancel);
+        }
     }
 
     getRepo(): {
@@ -124,12 +194,12 @@ export class IsomorphicGit extends GitManager {
                 return { cancel: true };
             },
             http: {
-                async request({
+                request: async ({
                     url,
                     method,
                     headers,
                     body,
-                }: GitHttpRequest): Promise<GitHttpResponse> {
+                }: GitHttpRequest): Promise<GitHttpResponse> => {
                     // We can't stream yet, so collect body and set it to the ArrayBuffer
                     // because that's what requestUrl expects
                     let collectedBody: ArrayBuffer | undefined;
@@ -137,7 +207,7 @@ export class IsomorphicGit extends GitManager {
                         collectedBody = await asyncIteratorToArrayBuffer(body);
                     }
 
-                    const res = await requestUrl({
+                    const res = await this.requestWithTimeout({
                         url,
                         method,
                         // Ask the server not to compress the response. The
@@ -894,11 +964,19 @@ export class IsomorphicGit extends GitManager {
     }
 
     async clone(url: string, dir: string, depth?: number): Promise<void> {
+        // isomorphic-git removes the destination gitdir on clone failure,
+        // including a lost or timed-out HTTP request. Never pass an existing one.
+        const repo = this.getRepo();
+        const destination =
+            repo.gitdir ?? normalizePath(dir === "." ? ".git" : `${dir}/.git`);
+        if (await this.app.vault.adapter.exists(destination)) {
+            throw new Error("Cannot clone into an existing Git repository.");
+        }
         const progressNotice = this.showNotice("Initializing clone");
         try {
             await this.wrapFS(
                 git.clone({
-                    ...this.getRepo(),
+                    ...repo,
                     dir: dir,
                     url: url,
                     depth: depth,

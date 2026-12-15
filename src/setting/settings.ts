@@ -784,6 +784,18 @@ export class ObsidianGitSettingsTab extends PluginSettingTab {
                         },
                     },
                     {
+                        name: "Mobile HTTP request timeout (seconds)",
+                        desc: "Stop waiting for a single Git HTTP response after this many seconds, including transfer time. Increase for large clones or slow connections. Set to 0 to disable.",
+                        visible: mobile,
+                        control: {
+                            type: "number",
+                            key: "mobileRequestTimeout",
+                            min: 0,
+                            step: 1,
+                            validate: validateInteger,
+                        },
+                    },
+                    {
                         name: "Custom Git binary path",
                         desc: "Path to the Git executable for a custom installation.",
                         visible: desktop,

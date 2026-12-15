@@ -26,6 +26,8 @@ export interface ObsidianGitSettings {
     autoPushInterval: number;
     autoPullInterval: number;
     autoPullOnBoot: boolean;
+    /** Total seconds to wait for each mobile HTTP response. 0 disables the deadline. */
+    mobileRequestTimeout: number;
     /** Seconds without Git output before a desktop Git command is aborted. 0 disables the timeout. */
     gitTimeout: number;
     /** Import the desktop shell's exported environment before running Git. */
