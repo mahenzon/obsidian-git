@@ -66,6 +66,212 @@ function fixture(count = 1) {
 afterEach(() => vi.useRealTimers());
 
 describe("Mobile file verification", () => {
+    it("stages only the selected directory, leaving other edits for a vault-wide command", async () => {
+        const { open, disk, indexEntries, adapter } = fixture(100);
+        for (const path of ["a/edit.md", "a/gone.md", "ab/other.md"]) {
+            indexEntries.set(path, "a".repeat(40));
+            if (!path.includes("gone")) disk.set(path, "b");
+        }
+        const tree = open();
+        const execute = vi.fn();
+        const manager = Object.assign(Object.create(WasmGit.prototype), {
+            tree,
+            repo: { journal: { pending: false }, execute },
+            tail: Promise.resolve(),
+        }) as WasmGit;
+        await manager.stageAll({ dir: "a" });
+        expect(execute).toHaveBeenCalledWith("stage", {
+            files: [
+                ["a/edit.md", new TextEncoder().encode("b").buffer],
+                ["a/gone.md", null],
+            ],
+            ignores: [],
+        });
+        expect(adapter.readBinary.mock.calls.map(([p]) => p)).toEqual([
+            "a/edit.md",
+            "a/edit.md",
+        ]);
+        expect((await tree.status()).changed.map((f) => f.path)).toEqual([
+            "a/edit.md",
+            "a/gone.md",
+            "ab/other.md",
+        ]);
+        tree.dispose();
+    });
+    it("rechecks the children of a replaced folder, but keeps verified siblings", async () => {
+        const { open, disk, hashes, indexEntries, notes } = fixture(100);
+        const t = open();
+        const path = "inbox/a.md";
+        notes.push({ path, stat: { ...notes[0]!.stat } });
+        disk.set(path, "a");
+        indexEntries.set(path, "a".repeat(40));
+        await t.status();
+        const before = t.reads;
+        t.audit();
+        const hash = hashes.getMockImplementation()!;
+        hashes.mockImplementationOnce(hash).mockImplementationOnce((files) => {
+            disk.set(path, "b");
+            t.dirty("inbox", true);
+            return files.map(() => "a".repeat(40));
+        });
+        expect((await t.status()).changed.map((f) => f.path)).toEqual([path]);
+        expect(t.reads - before).toBe(102);
+        disk.set(path, "a");
+        await t.status();
+        t.flush();
+        disk.set(path, "b");
+        t.dirty("inbox", true);
+        t.dispose();
+        const reopened = open();
+        expect((await reopened.status()).changed.map((f) => f.path)).toEqual([
+            path,
+        ]);
+        expect(reopened.reads).toBe(1);
+        reopened.dispose();
+    });
+    it("uses the current hidden ignore bytes once per scan, including when rules change", async () => {
+        const { open, disk, adapter, indexEntries } = fixture(1);
+        const t = open();
+        disk.set(".gitignore", "a");
+        indexEntries.set(".gitignore", "a".repeat(40));
+        expect((await t.status()).all).toHaveLength(0);
+        disk.set(".gitignore", "b");
+        expect((await t.status()).changed.map((f) => f.path)).toEqual([
+            ".gitignore",
+        ]);
+        expect(
+            adapter.readBinary.mock.calls.filter(([p]) => p === ".gitignore")
+        ).toHaveLength(2);
+        t.dispose();
+    });
+    it("confirms a disappearing file with a new listing before reporting a deletion", async () => {
+        const { open, disk, adapter } = fixture(4);
+        const t = open();
+        adapter.readBinary.mockImplementationOnce((path) => {
+            disk.delete(path);
+            throw Error("missing");
+        });
+        const result = await t.status();
+        expect(adapter.list).toHaveBeenCalledTimes(2);
+        expect(result.changed.map((f) => [f.path, f.workingDir])).toEqual([
+            ["0.md", "D"],
+        ]);
+        t.dirty("1.md");
+        adapter.readBinary.mockRejectedValueOnce(Error("permission denied"));
+        await expect(t.status()).rejects.toThrow("permission denied");
+        t.dispose();
+    });
+    it("retains audit deadlines after checking only a single path", async () => {
+        vi.useFakeTimers();
+        const { open, disk } = fixture(80);
+        const t = open();
+        await t.status("0.md");
+        disk.set("0.md", "b");
+        vi.advanceTimersByTime(301000);
+        expect((await t.status("0.md")).changed.map((f) => f.path)).toEqual([
+            "0.md",
+        ]);
+        expect(t.reads).toBe(2);
+        expect((await t.status(undefined, true)).verifying).toBe(true);
+        t.dispose();
+    });
+    it("drains only outstanding slots on resume and rechecks every file against the new audit", async () => {
+        const { open, adapter, disk } = fixture(400);
+        const t = open();
+        adapter.readBinary.mockImplementationOnce(async (path) => {
+            await Promise.resolve();
+            disk.set(path, "b");
+            t.audit();
+            return new TextEncoder().encode("a").buffer;
+        });
+        expect((await t.status()).changed.map((f) => f.path)).toEqual(["0.md"]);
+        expect(adapter.readBinary).toHaveBeenCalledTimes(416);
+        t.dispose();
+    });
+    it("reads only the requested subtree and keeps unrelated cold files unverified", async () => {
+        const { open, notes, disk, indexEntries, adapter } = fixture(100);
+        for (const [i, path] of [
+            "notes/a.md",
+            "notes/sub/b.md",
+            "notes-old/c.md",
+        ].entries()) {
+            const note = notes[i]!;
+            disk.delete(note.path);
+            indexEntries.delete(note.path);
+            note.path = path;
+            disk.set(path, "b");
+            indexEntries.set(path, "a".repeat(40));
+        }
+        const t = open();
+        t.dirty("notes-old/c.md");
+        const folder = await t.status("notes/");
+        expect(folder.changed.map((r) => r.path)).toEqual([
+            "notes/a.md",
+            "notes/sub/b.md",
+        ]);
+        expect(folder.verifying).toBeUndefined();
+        expect(adapter.readBinary.mock.calls.map(([p]) => p)).toEqual([
+            "notes/a.md",
+            "notes/sub/b.md",
+        ]);
+        const preview = await t.status(undefined, true);
+        expect(preview.verifying).toBe(true);
+        expect(preview.changed.map((r) => r.path)).toContain("notes-old/c.md");
+        disk.set("99.md", "b");
+        expect((await t.status()).changed.map((r) => r.path)).toContain(
+            "99.md"
+        );
+        t.dispose();
+    });
+    it("does not consume an unrelated audit or report a scoped command as provisional", async () => {
+        const { open, disk } = fixture(100);
+        const t = open();
+        await t.status();
+        disk.set("99.md", "b");
+        t.audit();
+        expect((await t.status("1.md")).verifying).toBeUndefined();
+        expect(t.reads).toBe(101);
+        expect(t.remaining).toBe(99);
+        expect((await t.status()).changed.map((r) => r.path)).toEqual([
+            "99.md",
+        ]);
+        expect(t.reads).toBe(200);
+        t.dispose();
+    });
+    it("relists on a new file without re-reading all verified notes or losing a same-stamp edit", async () => {
+        const { open, disk, hashes, adapter } = fixture(200);
+        const t = open();
+        await t.status();
+        t.audit();
+        hashes.mockImplementationOnce((files) => {
+            disk.set("new.md", "a");
+            t.dirty("new.md", true);
+            disk.set("0.md", "b");
+            t.dirty("0.md");
+            return files.map(() => "a".repeat(40));
+        });
+        const before = t.reads;
+        const result = await t.status();
+        expect(result.changed.map((r) => r.path)).toEqual(["0.md"]);
+        expect(adapter.list).toHaveBeenCalledTimes(3);
+        expect(t.reads - before).toBe(201);
+        expect(t.remaining).toBe(0);
+        t.dispose();
+    });
+    it("stops an obsolete scan after its in-flight batches when a new audit starts", async () => {
+        const { open, disk, hashes } = fixture(400);
+        const t = open();
+        hashes.mockImplementationOnce((files) => {
+            disk.set("0.md", "b");
+            t.audit();
+            return files.map(() => "a".repeat(40));
+        });
+        expect((await t.status()).changed.map((r) => r.path)).toEqual(["0.md"]);
+        expect(t.reads).toBeLessThanOrEqual(400 + 192);
+        expect(t.reads).toBeGreaterThan(400);
+        expect(t.remaining).toBe(0);
+        t.dispose();
+    });
     it("drains worker startup after a failed listing before allowing another command", async () => {
         const { open, startWorker, adapter, hashes } = fixture();
         const t = open();

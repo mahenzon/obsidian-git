@@ -11,6 +11,23 @@ import {
 } from "./storage";
 
 type Stamp = [string, string];
+type Scope = (path: string) => boolean;
+
+function scopeFor(dir?: string): Scope | undefined {
+    if (!dir || dir === ".") return;
+    const prefix = dir.replace(/\/$/, "") + "/";
+    return (path) => path === dir || path.startsWith(prefix);
+}
+
+// A folder can be replaced without an individual event for each child.
+function touched(paths: Set<string>, path: string) {
+    if (!paths.size) return false;
+    if (paths.has(path)) return true;
+    for (let i = path.lastIndexOf("/"); i > 0; i = path.lastIndexOf("/", i - 1))
+        if (paths.has(path.slice(0, i))) return true;
+    return false;
+}
+
 const verificationInterval = 5 * 60_000;
 const readConcurrency = 16;
 class MissingFile extends Error {
@@ -96,10 +113,12 @@ export class Worktree {
         try {
             this.app.saveLocalStorage(this.key, [
                 this.verification ? 0 : this.auditAt,
-                [...this.cache],
+                this.changed.size
+                    ? [...this.cache].filter(([p]) => !touched(this.changed, p))
+                    : [...this.cache],
                 unfinished
                     ? [...unfinished].filter(
-                          (p) => !this.cache.has(p) && !this.changed.has(p)
+                          (p) => !this.cache.has(p) && !touched(this.changed, p)
                       )
                     : [],
             ]);
@@ -112,7 +131,8 @@ export class Worktree {
         const name = path.slice(this.repo.root.length);
         this.changed.add(name);
         this.modified.delete(name);
-        if (this.cache.delete(name)) this.persistSoon();
+        if (this.cache.delete(name) || (structural && this.cache.size))
+            this.persistSoon();
         if (structural) this.invalidateListing();
     }
     invalidateListing() {
@@ -150,7 +170,7 @@ export class Worktree {
             const stat = this.app.vault.getFileByPath(full)?.stat;
             if (
                 !stat ||
-                this.changed.has(path) ||
+                touched(this.changed, path) ||
                 expected[0] !== this.stamp(path) ||
                 stat.size > maxFileBytes
             ) {
@@ -180,7 +200,7 @@ export class Worktree {
             files.forEach((path, i) => {
                 const expected = queue.get(path)!;
                 if (
-                    this.changed.has(path) ||
+                    touched(this.changed, path) ||
                     expected[0] !== this.stamp(path)
                 ) {
                     this.dirty(this.repo.root + path);
@@ -209,8 +229,9 @@ export class Worktree {
                     .size ?? maxFileBytes
         );
     }
-    private async readFiles(paths: string[]) {
+    private async readFiles(paths: string[], rules?: Map<string, ArrayBuffer>) {
         const start = performance.now();
+        const audit = this.verification;
         // Keep a small number of reads in flight, refilling each slot as it
         // completes. Drain all slots before returning or reporting a deletion.
         const a = this.app.vault.adapter;
@@ -219,13 +240,16 @@ export class Worktree {
         let missing: string | undefined;
         const slots = paths.slice(0, readConcurrency);
         await readAll(slots, async () => {
-            while (cursor < paths.length) {
+            while (cursor < paths.length && audit === this.verification) {
                 if (this.disposed) throw Error("Git manager unloaded");
                 const i = cursor++;
                 const path = paths[i]!;
                 const full = this.repo.root + path;
                 try {
-                    const bytes = await a.readBinary(full);
+                    // Hidden ignore files were already read for this very
+                    // inspection. Hash those same bytes, never a prior scan's.
+                    const bytes =
+                        rules?.get(path) ?? (await a.readBinary(full));
                     checkSize(bytes.byteLength);
                     data[i] = bytes;
                 } catch (error) {
@@ -251,9 +275,11 @@ export class Worktree {
     private async compare(
         paths: string[],
         visit: (path: string, hash: string) => void,
-        limit = 96
+        limit: number,
+        rules?: Map<string, ArrayBuffer>
     ) {
         if (!paths.length) return;
+        const audit = this.verification;
         let offset = 0;
         const take = () => {
             const group = this.fileBatch(paths, offset, limit);
@@ -261,24 +287,30 @@ export class Worktree {
             return group;
         };
         let current = take();
-        let data = await this.readFiles(current.names);
+        let data = await this.readFiles(current.names, rules);
         while (current.names.length) {
+            // A resume replaces the entire queue. Drain in-flight work, but
+            // don't issue thousands more reads for an obsolete snapshot.
+            if (this.disposed) throw Error("Git manager unloaded");
+            if (audit !== this.verification) return;
             const next = take();
             const ahead =
                 next.names.length && current.size + next.size <= batchBytes;
             if (ahead) this.overlaps++;
             const [hashed, readAhead] = await Promise.allSettled([
                 this.hash(data),
-                ahead ? this.readFiles(next.names) : undefined,
+                ahead ? this.readFiles(next.names, rules) : undefined,
             ]);
             // A concurrent deletion must never mask a failed worker.
             if (hashed.status === "rejected") throw hashed.reason;
             if (readAhead.status === "rejected") throw readAhead.reason;
+            if (this.disposed) throw Error("Git manager unloaded");
+            if (audit !== this.verification) return;
             const hashes = hashed.value,
                 prefetched = readAhead.value;
             current.names.forEach((name, i) => visit(name, hashes[i]!));
             if (!next.names.length) break;
-            data = prefetched ?? (await this.readFiles(next.names));
+            data = prefetched ?? (await this.readFiles(next.names, rules));
             current = next;
         }
     }
@@ -336,32 +368,42 @@ export class Worktree {
         return stat?.mtime ? [stat.mtime, stat.ctime, stat.size].join(":") : "";
     }
     async status(dir?: string, allowPending = false): Promise<Status> {
+        const scope = scopeFor(dir);
         if (!this.verification && Date.now() >= this.auditAt) this.audit();
         for (let attempt = 0; attempt < 3; attempt++) {
             const rev = this.revision;
             const dirty = this.changed;
-            this.changed = new Set();
+            this.changed = new Set(
+                scope ? [...dirty].filter((p) => !scope(p)) : []
+            );
             let result;
             try {
-                result = await this.scan(dir, allowPending, rev, dirty);
+                result = await this.scan(scope, allowPending && !scope, dirty);
+            } catch (error) {
+                // A failed read alone is never evidence for staging a removal.
+                // Relist and confirm absence, even if the vault event is late.
+                if (!(error instanceof MissingFile)) throw error;
+                this.dirty(this.repo.root + error.path, true);
             } finally {
                 if (!result) for (const path of dirty) this.changed.add(path);
             }
-            if (result && !this.changed.size && rev === this.revision) {
+            if (result && rev === this.revision) {
+                if (scope ? [...this.changed].some(scope) : this.changed.size)
+                    continue;
                 if (this.verification && !this.remaining)
                     this.finishVerification();
-                if (this.remaining) result.verifying = true;
+                if (!scope && this.remaining) result.verifying = true;
                 return result;
             }
         }
         throw Error("Files kept changing during the Git scan. Please retry.");
     }
     private async scan(
-        dir: string | undefined,
+        scope: Scope | undefined,
         allowPending: boolean,
-        revision: number,
         dirty: Set<string>
     ): Promise<Status | undefined> {
+        const audit = this.verification;
         const start = performance.now();
         // Only bootstrap the private worker in parallel. Read mutable Git
         // metadata after listing. Drain both tasks before releasing the queue.
@@ -388,11 +430,17 @@ export class Worktree {
         if (ignores.status === "rejected") throw ignores.reason;
         const { indexEntries, stagedFiles, untracked } =
             await this.repo.inspect(paths, ignores.value);
+        if (audit !== this.verification) return;
         const inspected = performance.now();
         const files = new Set(paths);
         const working = new Map<string, string>();
         const pending: string[] = [];
+        // A folder command needs verified contents only in that subtree.
+        // Keep the rest of the vault's cache, audit and cold preview intact.
         const next = new Map<string, Stamp>();
+        if (scope)
+            for (const [path, entry] of this.cache)
+                if (!scope(path)) next.set(path, entry);
         const stamps = new Map<string, string>();
         // A preview may omit unknown files only while they are explicitly
         // queued. Keep previously detected changes visible on every refresh.
@@ -407,6 +455,7 @@ export class Worktree {
         const cold = this.firstScan && indexEntries.size > 64;
         for (const [path, id] of indexEntries) {
             safe(path);
+            if (scope && !scope(path)) continue;
             if (!files.has(path)) {
                 if (await this.app.vault.adapter.exists(this.repo.root + path))
                     throw Error(
@@ -418,10 +467,11 @@ export class Worktree {
             }
             const stamp = this.stamp(path);
             const old = this.cache.get(path);
+            const edited = touched(dirty, path);
             const defer =
                 allowPending &&
                 stamp &&
-                !dirty.has(path) &&
+                !edited &&
                 !priority.has(this.repo.root + path) &&
                 !stagedFiles.has(path);
             const modified = this.modified.get(path);
@@ -434,7 +484,7 @@ export class Worktree {
                 stamp &&
                 old?.[0] === stamp &&
                 old[1] === id &&
-                !dirty.has(path) &&
+                !edited &&
                 (defer || !deferred.has(path))
             ) {
                 next.set(path, old);
@@ -455,23 +505,40 @@ export class Worktree {
                 }
             }
         }
-        await this.compare(pending, (path, hash) => {
-            const stamp = stamps.get(path)!;
-            if (stamp !== this.stamp(path)) this.dirty(this.repo.root + path);
-            else if (hash !== indexEntries.get(path)) {
-                working.set(path, "M");
-                if (allowPending && stamp && deferred.size)
-                    this.modified.set(path, [stamp, hash]);
-            } else if (stamp) next.set(path, [stamp, hash]);
-        });
-        for (const path of this.changed) next.delete(path);
-        // A resume during hashing invalidates this snapshot. Never publish
-        // hashes from the interrupted pass into the new verification queue.
-        if (this.revision !== revision) return;
-        this.firstScan = false;
-        this.pendingOnOpen = undefined;
+        if (audit !== this.verification) return;
+        const rules = new Map(
+            ignores.value.filter(([path]) => stamps.get(path) === "")
+        );
+        await this.compare(
+            pending,
+            (path, hash) => {
+                const stamp = stamps.get(path)!;
+                if (stamp !== this.stamp(path))
+                    this.dirty(this.repo.root + path);
+                else if (hash !== indexEntries.get(path)) {
+                    working.set(path, "M");
+                    if (allowPending && stamp && deferred.size)
+                        this.modified.set(path, [stamp, hash]);
+                } else if (stamp) next.set(path, [stamp, hash]);
+            },
+            96,
+            rules
+        );
+        if (this.changed.size)
+            for (const path of next.keys())
+                if (touched(this.changed, path)) next.delete(path);
+        // Relisting after a create/rename must not throw away the verified
+        // bytes of unchanged notes. A new audit, however, supersedes them.
+        if (audit !== this.verification) return;
+        if (!scope) {
+            this.firstScan = false;
+            this.pendingOnOpen = undefined;
+        }
         for (const path of deferred.keys())
-            if (!indexEntries.has(path) || this.changed.has(path))
+            if (
+                (!scope || scope(path)) &&
+                (!indexEntries.has(path) || this.changed.has(path))
+            )
                 deferred.delete(path);
         if (deferred.size || this.verification) this.verification = deferred;
         const changed =
@@ -486,13 +553,7 @@ export class Worktree {
             ...working.keys(),
             ...stagedFiles.keys(),
         ])) {
-            if (
-                dir &&
-                dir !== "." &&
-                path !== dir &&
-                !path.startsWith(dir.replace(/\/$/, "") + "/")
-            )
-                continue;
+            if (scope && !scope(path)) continue;
             const workingDir = working.get(path) ?? " ";
             all.push({
                 path,
