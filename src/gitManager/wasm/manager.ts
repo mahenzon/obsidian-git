@@ -3,7 +3,7 @@ import type ObsidianGit from "../../main";
 import { createAutoCommitPathSelector } from "../../autoCommitGlobs";
 import { GitOperation, type PullResult, type PushResult } from "../../types";
 import { IsomorphicGit } from "../isomorphicGit";
-import { Bridge } from "./bridge";
+import { Bridge, IntegrationConflict } from "./bridge";
 import { Repository } from "./repository";
 import { Worktree } from "./worktree";
 import { Journal, rootPrefix } from "./storage";
@@ -157,12 +157,19 @@ export class WasmGit extends IsomorphicGit {
                 return result;
             } catch (error) {
                 this.repo.close();
-                this.tree.audit();
+                // Only an explicit pre-write conflict can reuse verified files.
+                // Keep pending verification, edit events and the audit deadline.
+                if (
+                    error instanceof IntegrationConflict &&
+                    !this.repo.journal.pending
+                )
+                    this.tree.invalidateListing();
+                else this.tree.audit();
                 if (this.repo.journal.pending) this.plugin.gitReady = false;
                 // A failed command destroyed the worker. Let the visible view
                 // restart it once. A failed verification awaits manual retry.
                 else if (
-                    pending &&
+                    (pending || this.tree.remaining) &&
                     !checking &&
                     !this.closed &&
                     !document.hidden

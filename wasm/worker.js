@@ -155,10 +155,9 @@ async function execute(d) {
                 if (stagedFiles.size)
                     throw Error("Commit or unstage changes before pulling");
                 code = run(d.rebase ? 8 : 7);
-                if (code === 4)
-                    throw Error(
-                        "Integration conflict. Local files and branch preserved. Resolve with another Git client."
-                    );
+                // No checkout was installed. Discard the worker, including
+                // any in-memory replay objects, without publishing updates.
+                if (code === 4) return { conflict: true };
                 if (code)
                     updates.set(".git/index", fs.readFile(".git/index").buffer);
             }

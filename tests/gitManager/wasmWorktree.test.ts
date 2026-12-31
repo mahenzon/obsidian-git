@@ -2,7 +2,8 @@ import type { App } from "obsidian";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Repository } from "src/gitManager/wasm/repository";
 import type { IsomorphicGit } from "src/gitManager/isomorphicGit";
-import type { Bridge } from "src/gitManager/wasm/bridge";
+import { WasmGit } from "src/gitManager/wasm/manager";
+import { IntegrationConflict, type Bridge } from "src/gitManager/wasm/bridge";
 import { Worktree } from "src/gitManager/wasm/worktree";
 
 function fixture(count = 1) {
@@ -568,6 +569,73 @@ describe("Mobile file verification", () => {
         t.dirty("0.md", true);
         await t.status();
         expect(adapter.list).toHaveBeenCalledTimes(2);
+        t.dispose();
+    });
+});
+
+describe("Pre-write integration conflicts", () => {
+    async function fail(tree: Worktree, error: Error, interrupted = false) {
+        const close = vi.fn(),
+            journal = { pending: false },
+            plugin = { gitReady: true };
+        const manager = Object.create(WasmGit.prototype) as WasmGit;
+        Object.assign(manager, {
+            tree,
+            repo: { close, journal },
+            tail: Promise.resolve(),
+            plugin,
+        });
+        await expect(
+            manager["serial"](() => {
+                journal.pending = interrupted;
+                return Promise.reject(error);
+            }, true)
+        ).rejects.toBe(error);
+        expect(close).toHaveBeenCalledOnce();
+        expect(plugin.gitReady).toBe(!interrupted);
+    }
+    it("keeps the recovery barrier and audits after an interrupted write", async () => {
+        const t = fixture(80).open();
+        await t.status();
+        await fail(t, new IntegrationConflict(), true);
+        expect(t.remaining).toBe(80);
+        t.dispose();
+    });
+    it("reuses verified files but still relists and honors same-stamp edits", async () => {
+        const { open, adapter, disk } = fixture(80);
+        const t = open();
+        await t.status();
+        disk.set("2.md", "b");
+        t.dirty("2.md");
+        await fail(t, new IntegrationConflict());
+        expect((await t.status()).changed.map((row) => row.path)).toEqual([
+            "2.md",
+        ]);
+        expect(t.reads).toBe(81);
+        expect(adapter.list).toHaveBeenCalledTimes(2);
+        t.dispose();
+    });
+    it("retains a partial resume audit across a conflict", async () => {
+        const { open, disk } = fixture(80);
+        const t = open();
+        await t.status();
+        t.audit();
+        await t.verifyNext();
+        disk.set("77.md", "b");
+        await fail(t, new IntegrationConflict());
+        expect(t.remaining).toBe(48);
+        expect((await t.status()).changed[0]?.path).toBe("77.md");
+        expect(t.reads).toBe(160);
+        t.dispose();
+    });
+    it("does not mistake matching error text for a pre-write conflict", async () => {
+        const { open, disk } = fixture(80);
+        const t = open();
+        await t.status();
+        disk.set("17.md", "b");
+        await fail(t, Error(new IntegrationConflict().message));
+        expect(t.remaining).toBe(80);
+        expect((await t.status()).changed[0]?.path).toBe("17.md");
         t.dispose();
     });
 });

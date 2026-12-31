@@ -5,6 +5,14 @@ import type { Files } from "./storage";
 
 declare const GIT_WORKER_SOURCE: string;
 declare const GIT_WORKER_BINARY: string;
+// Only a pull stopped in the worker, before any journal or vault write.
+export class IntegrationConflict extends Error {
+    constructor() {
+        super(
+            "Integration conflict. Local files and branch preserved. Resolve with another Git client."
+        );
+    }
+}
 export type Reply = {
     code: number;
     pushed?: boolean;
@@ -132,6 +140,7 @@ export class Bridge {
             }: {
                 data: Reply & {
                     error?: string;
+                    conflict?: boolean;
                     action?: number;
                     body: ArrayBuffer;
                 };
@@ -152,6 +161,12 @@ export class Bridge {
                         reject
                     );
                 } else if (r.error) reject(Error(r.error));
+                else if (r.conflict)
+                    reject(
+                        data.op === "pull"
+                            ? new IntegrationConflict()
+                            : Error("Unexpected conflict response")
+                    );
                 else {
                     this.capacity = r.capacity;
                     resolve(r);
