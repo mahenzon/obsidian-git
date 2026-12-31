@@ -383,6 +383,52 @@ describe("Mobile file verification", () => {
         expect(active).toBe(0);
         t.dispose();
     });
+    it("stops refilling slots after disposal", async () => {
+        const { open, adapter } = fixture(100);
+        const t = open();
+        let release!: () => void;
+        const wait = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        adapter.readBinary.mockImplementation(async () => {
+            await wait;
+            return new ArrayBuffer(1);
+        });
+        const scan = t.status();
+        await vi.waitFor(() =>
+            expect(adapter.readBinary).toHaveBeenCalledTimes(16)
+        );
+        t.dispose();
+        release();
+        await expect(scan).rejects.toThrow("unloaded");
+        expect(adapter.readBinary).toHaveBeenCalledTimes(16);
+    });
+    it("drains ignore file reads after a sibling fails", async () => {
+        const { open, adapter, disk } = fixture();
+        const t = open();
+        disk.set(".gitignore", "a");
+        disk.set("sub/.gitignore", "b");
+        let release!: () => void;
+        const wait = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        adapter.readBinary.mockImplementation(async (p) => {
+            if (p === ".gitignore") throw Error("denied");
+            await wait;
+            return new ArrayBuffer(1);
+        });
+        let done = false;
+        const scan = t.status().finally(() => {
+            done = true;
+        });
+        await vi.waitFor(() =>
+            expect(adapter.readBinary).toHaveBeenCalledTimes(2)
+        );
+        expect(done).toBe(false);
+        release();
+        await expect(scan).rejects.toThrow("denied");
+        t.dispose();
+    });
     it("prefetches only one batch and keeps the worker serialized", async () => {
         const { open, adapter, hashes, disk } = fixture(200);
         const t = open();
@@ -758,13 +804,15 @@ describe("WASM index inspection", () => {
                 untracked: [],
             })
         );
-        vi.spyOn(repo, "startWorker").mockResolvedValue({
-            call,
-        } as unknown as Bridge);
+        vi.spyOn(repo, "startWorker").mockImplementation(() => {
+            repo["worker"] = { call, close: vi.fn() } as unknown as Bridge;
+            return Promise.resolve(repo["worker"]);
+        });
         return { repo, disk, call, bytes, adapter };
     }
     it("does not charge a delayed object read to the next worker after a failed batch", async () => {
         const { repo, adapter } = repository();
+        await repo.startWorker();
         const name = ".git/objects/ff/";
         vi.spyOn(adapter, "list").mockReturnValue({
             files: [name + "a".repeat(38), name + "b".repeat(38)],
@@ -809,6 +857,35 @@ describe("WASM index inspection", () => {
         expect(call).toHaveBeenCalledTimes(7);
         disk.set(".git/refs/heads/main.lock", "locked");
         await expect(inspect()).rejects.toThrow("locked");
+        repo.dispose();
+    });
+    it("stops before reading a pack when unloaded during stat", async () => {
+        const { repo, adapter } = repository();
+        await repo.startWorker();
+        vi.spyOn(adapter, "list").mockReturnValue({
+            files: [".git/objects/pack/pack-" + "f".repeat(40) + ".pack"],
+            folders: [],
+        });
+        adapter.stat.mockImplementationOnce(() => {
+            repo.dispose();
+            return { size: 1 };
+        });
+        const read = vi.spyOn(adapter, "readBinary");
+        await expect(repo["scanObjects"]()).rejects.toThrow("unloaded");
+        expect(read).not.toHaveBeenCalled();
+    });
+    it("reads large loose objects separately", async () => {
+        const { repo, adapter, call } = repository();
+        await repo.startWorker();
+        vi.spyOn(adapter, "list").mockReturnValue({
+            files: ["a", "b", "c"].map(
+                (c) => ".git/objects/ff/" + c.repeat(38)
+            ),
+            folders: [],
+        });
+        adapter.stat.mockReturnValue({ size: 4 * 1024 * 1024 });
+        await repo["scanObjects"]();
+        expect(call).toHaveBeenCalledTimes(3);
         repo.dispose();
     });
     it("checks pack sizes before allocation and transfers one pack at a time", async () => {

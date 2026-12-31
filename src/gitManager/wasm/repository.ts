@@ -9,6 +9,8 @@ import {
     plan,
     read,
     readAll,
+    readBatch,
+    batchBytes,
     rootPrefix,
     safe,
     type Files,
@@ -133,34 +135,51 @@ export class Repository {
         const paths = (
             await listFiles(this.adapter, this.root, ".git/objects")
         ).filter((path) => objectPath.test(path));
-        const worker = this.worker!;
-        let total = 0;
-        // Unknown-size packs can each be as large as the entire object budget.
-        // Transfer one at a time, retaining parallel reads for loose objects.
-        const load = async (names: string[]) => {
-            const files = await readAll(names, async (path) => {
-                const data = await this.adapter.readBinary(this.root + path);
-                total += data.byteLength;
-                if (total > maxObjectBytes) throw Error(objectLimit);
-                return [path, data] as const;
-            });
-            if (worker !== this.worker) throw Error("Git manager unloaded");
-            await worker.call(
-                { op: "objects", files },
-                files.map(([, bytes]) => bytes)
-            );
+        const worker = this.worker;
+        if (this.disposed || !worker) throw Error("Git manager unloaded");
+        const active = () => {
+            if (worker !== this.worker || this.disposed)
+                throw Error("Git manager unloaded");
         };
-        const loose: string[] = [];
-        for (const path of paths) {
-            if (path.startsWith(".git/objects/pack/")) {
-                const stat = await this.adapter.stat(this.root + path);
-                if (stat && total + stat.size > maxObjectBytes)
+        let total = 0;
+        // Preflight sizes before allocating pack or loose-object payloads.
+        // Unknown sizes run alone. Account again for the actual bytes read.
+        await batch(paths, async (names) => {
+            active();
+            const sizes = await readAll(names, async (path) => ({
+                path,
+                size: (await this.adapter.stat(this.root + path))?.size,
+            }));
+            for (let i = 0; i < sizes.length;) {
+                active();
+                const group = readBatch(
+                    sizes,
+                    i,
+                    16,
+                    ({ size }) => size ?? batchBytes + 1
+                );
+                i += group.names.length;
+                if (
+                    group.names[0]!.size !== undefined &&
+                    total + group.size > maxObjectBytes
+                )
                     throw Error(objectLimit);
-                await load([path]);
-            } else loose.push(path);
-        }
-        await batch(loose, load);
-        if (worker !== this.worker) throw Error("Git manager unloaded");
+                const files = await readAll(group.names, async ({ path }) => {
+                    const data = await this.adapter.readBinary(
+                        this.root + path
+                    );
+                    total += data.byteLength;
+                    if (total > maxObjectBytes) throw Error(objectLimit);
+                    return [path, data] as const;
+                });
+                active();
+                await worker.call(
+                    { op: "objects", files },
+                    files.map(([, bytes]) => bytes)
+                );
+            }
+        });
+        active();
         this.objectBytes = total;
     }
     private async snapshot() {

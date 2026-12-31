@@ -220,6 +220,7 @@ export class Worktree {
         const slots = paths.slice(0, readConcurrency);
         await readAll(slots, async () => {
             while (cursor < paths.length) {
+                if (this.disposed) throw Error("Git manager unloaded");
                 const i = cursor++;
                 const path = paths[i]!;
                 const full = this.repo.root + path;
@@ -319,12 +320,10 @@ export class Worktree {
         const exclude = ".git/info/exclude";
         const ignores: [string, ArrayBuffer][] = [];
         await batch([...files, exclude], async (names) => {
-            const contents = await Promise.all(
-                names.map((path) =>
-                    probe || path === exclude
-                        ? read(a, this.repo.root + path)
-                        : a.readBinary(this.repo.root + path)
-                )
+            const contents = await readAll(names, async (path) =>
+                probe || path === exclude
+                    ? read(a, this.repo.root + path)
+                    : a.readBinary(this.repo.root + path)
             );
             contents.forEach((bytes, i) => {
                 if (bytes !== null) ignores.push([names[i]!, bytes]);
