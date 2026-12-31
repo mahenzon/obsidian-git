@@ -176,6 +176,10 @@ export class Bridge {
         }).finally(() => {
             window.clearTimeout(timer);
             this.abort = undefined;
+            this.worker.onmessage =
+                this.worker.onerror =
+                this.worker.onmessageerror =
+                    null;
         });
     }
     close() {

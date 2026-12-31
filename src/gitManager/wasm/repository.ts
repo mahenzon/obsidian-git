@@ -14,6 +14,9 @@ import {
     type Files,
 } from "./storage";
 
+const maxObjectBytes = 96 * 1024 * 1024;
+const objectLimit =
+    "Git objects exceed the 96 MiB experimental limit. Switch to JavaScript.";
 const oid = /^[0-9a-f]{40}$/;
 const text = (data: ArrayBuffer | null | undefined) =>
     data ? new TextDecoder().decode(data).trim() : "";
@@ -132,14 +135,13 @@ export class Repository {
         ).filter((path) => objectPath.test(path));
         const worker = this.worker!;
         let total = 0;
-        await batch(paths, async (names) => {
+        // Unknown-size packs can each be as large as the entire object budget.
+        // Transfer one at a time, retaining parallel reads for loose objects.
+        const load = async (names: string[]) => {
             const files = await readAll(names, async (path) => {
                 const data = await this.adapter.readBinary(this.root + path);
                 total += data.byteLength;
-                if (total > 96 * 1024 * 1024)
-                    throw Error(
-                        "Git objects exceed the 96 MiB experimental limit. Switch to JavaScript."
-                    );
+                if (total > maxObjectBytes) throw Error(objectLimit);
                 return [path, data] as const;
             });
             if (worker !== this.worker) throw Error("Git manager unloaded");
@@ -147,7 +149,17 @@ export class Repository {
                 { op: "objects", files },
                 files.map(([, bytes]) => bytes)
             );
-        });
+        };
+        const loose: string[] = [];
+        for (const path of paths) {
+            if (path.startsWith(".git/objects/pack/")) {
+                const stat = await this.adapter.stat(this.root + path);
+                if (stat && total + stat.size > maxObjectBytes)
+                    throw Error(objectLimit);
+                await load([path]);
+            } else loose.push(path);
+        }
+        await batch(loose, load);
         if (worker !== this.worker) throw Error("Git manager unloaded");
         this.objectBytes = total;
     }
@@ -266,13 +278,8 @@ export class Repository {
             },
         };
     }
-    async hashes(files: [string, ArrayBuffer][]) {
-        return (
-            await this.worker!.call(
-                { op: "hash", files },
-                files.map(([, bytes]) => bytes)
-            )
-        ).hashes;
+    async hashes(files: ArrayBuffer[]) {
+        return (await this.worker!.call({ op: "hash", files }, files)).hashes;
     }
     private async prepare(inputs: {
         head: string;
@@ -332,7 +339,9 @@ export class Repository {
     }
     async execute(
         op: "stage" | "commit" | "fetch" | "push" | "pull",
-        args: Record<string, unknown> = {}
+        args: Record<string, unknown> & {
+            files?: [string, ArrayBuffer | null][];
+        } = {}
     ) {
         this.statusCache = undefined;
         const { original, remote, url, inputs } = await this.snapshot();
@@ -350,9 +359,14 @@ export class Repository {
         const worker = await this.prepare(inputs);
         if (op === "push" && !inputs.upstream)
             throw Error("Fetch the remote branch before pushing");
+        // Stage inputs belong to this operation. Keep the index, preimages
+        // and journal guards on the main thread.
+        const transfer = new Set<ArrayBuffer>();
+        for (const [, bytes] of args.files ?? [])
+            if (bytes) transfer.add(bytes);
         const response = await worker.call(
             { op, ...inputs, ...args },
-            [],
+            [...transfer],
             ["push", "pull", "fetch"].includes(op) ? url : undefined
         );
         const { updates, preimages } = response;
@@ -380,7 +394,7 @@ export class Repository {
                 if (objectPath.test(path) && data) {
                     this.objectBytes += data.byteLength;
                 }
-            if (this.objectBytes > 96 * 1024 * 1024) {
+            if (this.objectBytes > maxObjectBytes) {
                 this.close();
                 return response;
             }

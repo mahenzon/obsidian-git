@@ -28,9 +28,9 @@ globalThis.rpc = (action, body) =>
         reply = resolve;
         postMessage({ action, body }, [body]);
     });
-function install(path, bytes) {
+function install(path, bytes, canOwn = false) {
     fs.mkdirTree(path.slice(0, path.lastIndexOf("/")) || ".");
-    fs.writeFile(path, new Uint8Array(bytes));
+    fs.writeFile(path, new Uint8Array(bytes), { canOwn });
 }
 function collect(dir) {
     for (const name of fs.readdir(dir)) {
@@ -98,18 +98,28 @@ async function execute(d) {
     }
     if (d.op === "objects") {
         for (const [name, bytes] of d.files) {
-            install(name, bytes);
+            install(name, bytes, true);
             objects.add(name);
         }
         return {};
     }
     if (d.op === "hash") {
-        return {
-            hashes: d.files.map(([, bytes]) => {
-                run(12, "", "", bytes);
-                return globalThis.blobId;
-            }),
-        };
+        // Hash calls are synchronous. Reuse an allocation for the batch.
+        const size = Math.max(1, ...d.files.map((b) => b.byteLength));
+        const ptr = engine._malloc(size);
+        if (!ptr) throw Error("Insufficient worker memory");
+        try {
+            return {
+                hashes: d.files.map((bytes) => {
+                    engine.HEAPU8.set(new Uint8Array(bytes), ptr);
+                    if (engine._run_op(12, 0, 0, ptr, bytes.byteLength) < 0)
+                        throw Error("libgit2 failed while hashing");
+                    return globalThis.blobId;
+                }),
+            };
+        } finally {
+            engine._free(ptr);
+        }
     }
     install(".git/index", d.index);
     fs.writeFile(local, d.head + "\n");

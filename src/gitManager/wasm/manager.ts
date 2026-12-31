@@ -156,6 +156,8 @@ export class WasmGit extends IsomorphicGit {
                     this.app.workspace.trigger("obsidian-git:refresh");
                 return result;
             } catch (error) {
+                // Capture resume work before audit() schedules a new pass.
+                const resume = pending || this.tree.remaining;
                 this.repo.close();
                 // Only an explicit pre-write conflict can reuse verified files.
                 // Keep pending verification, edit events and the audit deadline.
@@ -169,7 +171,7 @@ export class WasmGit extends IsomorphicGit {
                 // A failed command destroyed the worker. Let the visible view
                 // restart it once. A failed verification awaits manual retry.
                 else if (
-                    (pending || this.tree.remaining) &&
+                    resume &&
                     !checking &&
                     !this.closed &&
                     !document.hidden

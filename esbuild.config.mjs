@@ -16,11 +16,18 @@ const prod = process.argv[2] === "production";
 const device = process.argv[3] === "device";
 const wasm = existsSync("wasm/engine.wasm");
 if (device && !wasm) throw Error("Build the libgit2 module first.");
-const worker = wasm
-    ? readFileSync("wasm/engine.js", "utf8") +
-      "\n" +
-      readFileSync("wasm/worker.js", "utf8")
-    : "";
+let worker = "";
+if (wasm) {
+    worker =
+        readFileSync("wasm/engine.js", "utf8") +
+        "\n" +
+        readFileSync("wasm/worker.js", "utf8");
+    // The main bundle sees a string, so minify the worker separately.
+    if (prod)
+        worker = (
+            await esbuild.transform(worker, { minify: true, target: "es2018" })
+        ).code;
+}
 const compressed = wasm
     ? gzipSync(readFileSync("wasm/engine.wasm"), { level: 9 }).toString(
           "base64"

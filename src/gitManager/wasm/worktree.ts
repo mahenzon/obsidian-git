@@ -214,7 +214,7 @@ export class Worktree {
         // Keep a small number of reads in flight, refilling each slot as it
         // completes. Drain all slots before returning or reporting a deletion.
         const a = this.app.vault.adapter;
-        const data: [string, ArrayBuffer][] = [];
+        const data: ArrayBuffer[] = [];
         let cursor = 0;
         let missing: string | undefined;
         const slots = paths.slice(0, readConcurrency);
@@ -226,7 +226,7 @@ export class Worktree {
                 try {
                     const bytes = await a.readBinary(full);
                     checkSize(bytes.byteLength);
-                    data[i] = [path, bytes];
+                    data[i] = bytes;
                 } catch (error) {
                     cursor = paths.length;
                     if (await a.exists(full)) throw error;
@@ -239,7 +239,7 @@ export class Worktree {
         this.reads += data.length;
         return data;
     }
-    private async hash(data: [string, ArrayBuffer][]) {
+    private async hash(data: ArrayBuffer[]) {
         const start = performance.now();
         const hashes = await this.repo.hashes(data);
         this.hashMs += performance.now() - start;

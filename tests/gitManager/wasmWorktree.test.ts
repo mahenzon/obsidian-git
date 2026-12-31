@@ -37,9 +37,8 @@ function fixture(count = 1) {
         loadLocalStorage: (k: string) => structuredClone(saved.get(k)),
     } as unknown as App;
     const indexEntries = new Map(notes.map((n) => [n.path, "a".repeat(40)]));
-    const hashes = vi.fn(
-        (files: [string, ArrayBuffer][]): string[] | Promise<string[]> =>
-            files.map(([, b]) => new TextDecoder().decode(b).repeat(40))
+    const hashes = vi.fn((files: ArrayBuffer[]): string[] | Promise<string[]> =>
+        files.map((b) => new TextDecoder().decode(b).repeat(40))
     );
     const startWorker = vi.fn(() => Promise.resolve());
     const repo = {
@@ -631,7 +630,15 @@ describe("Mobile file verification", () => {
 });
 
 describe("Pre-write integration conflicts", () => {
-    async function fail(tree: Worktree, error: Error, interrupted = false) {
+    afterEach(() => vi.unstubAllGlobals());
+    async function fail(
+        tree: Worktree,
+        error: Error,
+        interrupted = false,
+        resume = false
+    ) {
+        vi.stubGlobal("document", { hidden: false });
+        const trigger = vi.fn();
         const close = vi.fn(),
             journal = { pending: false },
             plugin = { gitReady: true };
@@ -641,16 +648,31 @@ describe("Pre-write integration conflicts", () => {
             repo: { close, journal },
             tail: Promise.resolve(),
             plugin,
+            app: { workspace: { trigger } },
         });
         await expect(
             manager["serial"](() => {
+                if (resume) tree.audit();
                 journal.pending = interrupted;
                 return Promise.reject(error);
-            }, true)
+            })
         ).rejects.toBe(error);
         expect(close).toHaveBeenCalledOnce();
         expect(plugin.gitReady).toBe(!interrupted);
+        return trigger;
     }
+    it("resumes existing verification but does not eagerly rescan after a rejected fetch", async () => {
+        const t = fixture(80).open();
+        await t.status();
+        expect(await fail(t, Error("authentication"))).not.toHaveBeenCalled();
+        expect(t.remaining).toBe(80);
+        await t.status();
+        expect(
+            await fail(t, new IntegrationConflict(), false, true)
+        ).toHaveBeenCalledWith("obsidian-git:refresh");
+        expect(t.remaining).toBe(80);
+        t.dispose();
+    });
     it("keeps the recovery barrier and audits after an interrupted write", async () => {
         const t = fixture(80).open();
         await t.status();
@@ -707,6 +729,7 @@ describe("WASM index inspection", () => {
             [".git/config", "config1"],
         ]);
         const adapter = {
+            stat: vi.fn(() => ({ size: 0 })),
             getResourcePath: (p: string) => "app://test/vault/" + p,
             exists: vi.fn((p: string) => disk.has(p)),
             list: (folder: string) => ({
@@ -786,6 +809,45 @@ describe("WASM index inspection", () => {
         expect(call).toHaveBeenCalledTimes(7);
         disk.set(".git/refs/heads/main.lock", "locked");
         await expect(inspect()).rejects.toThrow("locked");
+        repo.dispose();
+    });
+    it("checks pack sizes before allocation and transfers one pack at a time", async () => {
+        const { repo, adapter } = repository();
+        const pack = ".git/objects/pack/pack-" + "f".repeat(40);
+        vi.spyOn(adapter, "list").mockReturnValue({
+            files: [pack + ".idx", pack + ".pack"],
+            folders: [],
+        });
+        adapter.stat
+            .mockReturnValueOnce({ size: 8 })
+            .mockReturnValueOnce({ size: 96 * 1024 * 1024 });
+        const read = vi
+            .spyOn(adapter, "readBinary")
+            .mockReturnValue(new ArrayBuffer(8));
+        const call = vi.fn();
+        repo["worker"] = { call, close: vi.fn() } as unknown as Bridge;
+        await expect(repo["scanObjects"]()).rejects.toThrow("96 MiB");
+        expect(read).toHaveBeenCalledOnce();
+        expect(call).toHaveBeenCalledOnce();
+        repo.dispose();
+    });
+    it("only transfers owned stage inputs, excluding deletions and duplicate buffers", async () => {
+        const { repo, call, bytes } = repository();
+        const empty = bytes(""),
+            blob = bytes("content");
+        await repo.execute("stage", {
+            files: [
+                ["a", blob],
+                ["b", null],
+                ["c", blob],
+                ["zero", empty],
+            ],
+        });
+        expect(call).toHaveBeenCalledWith(
+            expect.objectContaining({ op: "stage" }),
+            [blob, empty],
+            undefined
+        );
         repo.dispose();
     });
     it("invalidates inspection after staging or a worker restart", async () => {
