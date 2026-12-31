@@ -16,7 +16,7 @@ The shared inputs are live-base, live-ff, live-conflict and live-rebase. The two
 
 The report records candidate IDs and separate publication states. A candidate ID alone does not establish publication. The helper marks a branch verified after independently reading the public advertisement. It also checks the tracking ref after fetching. On a timeout or partial success, retain the report and inspect both remote refs before doing anything else. The helper does not retry writes. A successful run consumes both starting tips.
 
-See the [earlier paired regression runs](RESULTS.md) for a comparison of the two WASM builds.
+See the [Android results](ANDROID.md) for the GitHub sync check, the corrected reopen comparison and the follow-up verification tests. The [paired desktop runs](RESULTS.md) compare conflict handling in two WASM builds.
 
 ## Interpretation
 
