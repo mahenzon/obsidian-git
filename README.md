@@ -1,5 +1,7 @@
 # Git Plugin for Obsidian
 
+> **Experimental mobile branch.** This fork adds an opt-in libgit2 WebAssembly backend. JavaScript remains the mobile default and native Git remains the desktop default. Use a disposable vault. See [build instructions and limits](wasm/README.md), [offline tests](experiments/mobile-sync/DEVICE.md) and [live GitHub tests](experiments/live-sync/README.md). A standard build without the generated engine only supports the original backends.
+
 A powerful community plugin for [Obsidian.md](https://obsidian.md) that brings Git integration right into your vault. Automatically commit, pull, push, and see your changes — all within Obsidian.
 
 ## Documentation
