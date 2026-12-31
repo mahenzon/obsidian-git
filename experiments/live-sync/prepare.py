@@ -48,6 +48,8 @@ def switch(name, parent):
 
 
 git(peer, "init", "-q", "-b", "live-base")
+# Preserve the original live-phone fixture bytes so existing input refs
+# can be reused. The comparison publishes only to live-js and live-wasm.
 put("README.md", "# Disposable Git sync checks\n\nSynthetic notes and binary fixtures only.\n"
     "The live-phone branch receives a verified test merge from Obsidian.\n")
 put(".gitignore", ".DS_Store\n.obsidian/\n.trash/\n")
@@ -113,8 +115,11 @@ git(peer, "switch", "-q", "live-phone")
 git(peer, "fsck", "--strict", "--no-dangling")
 assert git(peer, "status", "--porcelain") == ""
 
+# Only these two identical starting tips receive public updates.
+for branch in ("live-js", "live-wasm"):
+    git(peer, "branch", branch, target)
 refs = {"live-base": base, "live-ff": ff, "live-conflict": conflict,
-        "live-rebase": rebase, "live-phone": target}
+        "live-rebase": rebase, "live-js": target, "live-wasm": target}
 for name, oid in refs.items():
     assert git(peer, "rev-parse", "refs/heads/" + name) == oid
     assert len(git(peer, "ls-tree", "-r", "--name-only", oid).splitlines()) == 3003

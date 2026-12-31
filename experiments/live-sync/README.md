@@ -1,52 +1,67 @@
-# Git Live 2.4
+# Git Live 2.5
 
-Git Live runs the [experimental Obsidian Git plugin](../../wasm/README.md) in a disposable vault against a dedicated public GitHub repository. The numbered lab version identifies the test vault. The regular plugin retains its upstream ID and version. Keep both plugins out of personal vaults.
+This is a one-run comparison for a disposable **public** GitHub repository. The ZIP installs the [regular experimental plugin](../../wasm/README.md) with its upstream ID, plus a separate Git Live helper. Only the helper starts enabled. See the [phone instructions](START.md). The helper uses internal Obsidian APIs tested in 1.16.2. Do not copy it into a personal vault.
 
-## Phone test
+## Design
 
-Use the [phone instructions](START.md) in a fresh extraction. Only Git Live starts enabled. **Prepare vault** creates a repository in `TestRepo`, sets up the local Git manager for WASM, then enables Git. The helper uses internal Obsidian plugin registry APIs tested with 1.16.2. The credential belongs in Git's device secret selector. The helper never reads or logs it. Automatic sync is off.
+The helper provisions three independent copies of one 3,000-note tree. Each copy starts from the same commit, index, object pack and attachments. The helper reloads the actual plugin for each operation group, selects the backend using the normal vault setting, and runs its methods through the Git command queue. It restores the initial TestRepo setting. Automatic sync stays off.
 
-**Run live checks** uses the regular plugin's command queue and manager. The two generated phone commits and a merge will be public on `live-phone`. The report stays outside the repository. This test assumes a single writer. Do not edit the fixtures, run Git commands or update the remote while testing.
+| Folder | Backend | Workload |
+| --- | --- | --- |
+| TestRepo | libgit2 WASM | Fast-forward, two edits, stage and commit separately, merge, publish to live-wasm and reopen |
+| JsRepo | isomorphic-git | Same starting tree, file changes and checks, publish to live-js and reopen |
+| Replay | libgit2 WASM | Same initial changes, then intentional conflicts, linear rebase with backup and local journal recovery. No push |
 
-| Remote branch | Purpose |
-| --- | --- |
-| `live-base` | Initial tree with 3,000 Markdown notes and two binary files |
-| `live-ff` | Incoming rename, deletion, new note and binary update |
-| `live-conflict` | Overlapping edit that must stop merge and rebase without losing local edits |
-| `live-rebase` | Clean upstream for replaying the two local commits, with a backup ref |
-| `live-phone` | Independent first-line edit for a same-note merge and the only push target |
+The shared inputs are live-base, live-ff, live-conflict and live-rebase. The two output branches start at the same independent first-line change. The helper verifies expected Git tree IDs, parents, messages, synthetic identities and the configured destination. It builds and checks both candidate histories before sending either. Each push is non-forced. The JS test manager pins its transport to the Git services of the generated URL. Never run this concurrently with another writer.
 
-Before pushing, the helper checks the destination, the branch tip, the commit parents, test authors, messages and the exact Git tree IDs computed by native Git. It checks the public ref independently after the push. Reopen repeats the public check and a full disk scan. The test stops on unexpected state. A timeout can leave the push outcome uncertain. Check the remote before another attempt. Use a fresh fixture for a second successful run.
+The report records candidate IDs and separate publication states. A candidate ID alone does not establish publication. The helper marks a branch verified after independently reading the public advertisement. It also checks the tracking ref after fetching. On a timeout or partial success, retain the report and inspect both remote refs before doing anything else. The helper does not retry writes. A successful run consumes both starting tips.
+
+See the [earlier paired regression runs](RESULTS.md) for a comparison of the two WASM builds.
+
+## Interpretation
+
+- One run gives paired observations. WASM runs first, then JavaScript. Filesystem caches, network traffic, server timing and temperature can change between them. Do not infer a general speedup from one phone run.
+- Manager startup includes plugin reinitialization. Initial status includes first use of the engine. The initial WASM check explicitly verifies all files. JS uses its own status matrix. The following warm check uses the normal status path. Neither measurement is app launch time.
+- Each backend runs its normal fetch policy. JavaScript may fetch other advertised branches while WASM requests just the tracked branch. Pull includes its own fetch. Network timings are end-to-end plugin actions with different transfer volumes. Do not sum them into an engine-only benchmark.
+- Staging and committing are timed separately. The application can also combine them in Commit All. Replay tests are reported separately because the standard JS manager has no linear rebase. Reopen verifies the merged note, attachments, public ref and local status. WASM explicitly audits all files again.
+- WASM read counts cover worktree verification, excluding Git metadata. Read and hash timers may overlap. Capacity measures the worker's linear memory, excluding JavaScript and Obsidian. The report uses fixed labels and error codes. Both commits and their time zone offsets are public, while credentials and the local report stay out of Git.
 
 ## Build and seed
 
-First follow the [WASM build guide](../../wasm/README.md), including the production bundle. Use a new empty public test repository. Replace `OWNER/REPOSITORY` with its GitHub path. The Python generator and the packager work locally. The two push commands publish the generated history. They do not force-update any branches.
+Follow the [WASM build guide](../../wasm/README.md) first. Use a fresh empty disposable repository. Replace OWNER/REPOSITORY with the GitHub path and use a new output directory. The generator and packager are local. Only the two push commands publish synthetic commits.
 
 ```sh
 python3 experiments/live-sync/prepare.py OWNER/REPOSITORY ../live-fixture
 node experiments/live-sync/package.mjs ../live-fixture ../libgit2 ../phone-kit
 git -C ../live-fixture/peer remote add origin git@github.com:OWNER/REPOSITORY.git
 git -C ../live-fixture/peer push origin refs/heads/live-base
-git -C ../live-fixture/peer push --atomic origin refs/heads/live-ff refs/heads/live-conflict refs/heads/live-rebase refs/heads/live-phone
+git -C ../live-fixture/peer push --atomic origin refs/heads/live-ff refs/heads/live-conflict refs/heads/live-rebase refs/heads/live-js refs/heads/live-wasm
 ```
 
-Ship only `../phone-kit/Git-Live-2.4.zip` to the phone. The ZIP contains visible sample notes and the hidden `.obsidian` directory. Git Live writes the index, object pack, refs and attachments through the vault adapter during preparation to avoid missing hidden files and truncated binary files during extraction.
+Ship only `../phone-kit/Git-Live-2.5.zip`. It contains visible notes and the hidden settings folder. The helper writes Git metadata and binary attachments through the vault adapter and checks every written payload. This avoids truncated binary files and missing nested Git directories on mobile extraction.
 
 ## Desktop checks
 
-Use a trusted, freshly generated kit. The macOS runner launches isolated instances of Obsidian with a fresh profile and a copy of the kit. It forces the mobile backend and adds instrumentation to the extracted plugins. Place the official `obsidian-1.16.2.asar` next to the `phone-kit` directory. The runner checks its hash. To install the driver dependency, use a separate sibling directory with the lockfile from the offline lab.
+The macOS runner uses disposable Obsidian profiles and a freshly extracted copy of the kit. It forces mobile mode and instruments only the extracted copy. Place the official `obsidian-1.16.2.asar` next to the phone-kit directory. The runner verifies its checksum. Install the driver with the offline lab lockfile.
 
 ```sh
 mkdir ../live-driver
 cp experiments/mobile-sync/{package.json,pnpm-lock.yaml} ../live-driver/
 cp experiments/live-sync/desktop.mjs ../live-driver/
 (cd ../live-driver && pnpm install --frozen-lockfile --ignore-scripts)
-for mode in local --dirty --denied --no-secret --wrong-remote --extra-commit; do
+for mode in local --dirty --denied --no-secret --wrong-remote --extra-commit --js-proxy --js-pushurl --second-timeout; do
     node ../live-driver/desktop.mjs ../phone-kit ../live-fixture "$mode"
 done
 node ../live-driver/desktop.mjs ../phone-kit ../live-fixture --github-read
 ```
 
-The local run uses an authenticated loopback Git server, relaunches the app and checks the resulting trees and object databases with native Git. Negative cases exercise an extra file, an authentication error, missing credentials, a changed remote and an unexpected commit. The optional GitHub run allows only anonymous upload-pack requests and stops before push. It needs the original remote tips.
+Local runs use a loopback Git server and test credentials. Native Git verifies the pushed trees and object databases. The timeout case loses the second response after the server accepts the write and checks that reopening preserves the stopped report. The optional GitHub rehearsal allows anonymous upload-pack requests only. It stops before the first push and requires the original remote tips.
 
-For a separate native check after the phone push, clone the public repository, run `git fsck --strict --no-dangling` and compare `git rev-parse origin/live-phone^{tree}` with `trees.merge2` in `../live-fixture/fixture.json`. The other four branches should still match `refs`. The tip should match the report.
+For independent verification after the phone test, use a fresh bare clone. Run `git fsck --full --strict --no-dangling`, compare both output commits with the report, and compare both trees with `trees.merge2` in the generated fixture. Check that the input branches still match `refs`.
+
+The following commands check both report sections, object integrity, all generated trees, parent order, test identities and input refs with native Git.
+
+```sh
+git clone --bare https://github.com/OWNER/REPOSITORY.git ../observed.git
+python3 experiments/live-sync/verify.py ../live-fixture 'Git Live report.md' ../observed.git
+```

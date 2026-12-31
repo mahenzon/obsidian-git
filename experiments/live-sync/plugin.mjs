@@ -1,19 +1,26 @@
 import { Plugin, Modal, Notice, apiVersion } from "obsidian";
-import { Checks, CheckError, check, fixture, provision } from "./checks.mjs";
+import {
+    cases,
+    Checks,
+    CheckError,
+    check,
+    fixture,
+    provision,
+} from "./checks.mjs";
 
 const report = "Git Live report.md";
 const title = "# Git Live report\n\n";
 const marker = ".obsidian/git-live.json";
-const key = "git-live-checks:prepared";
+const key = "git-live-checks:prepared:2.5";
 const help =
     "In Git → Identity, select or create a device secret under Git server password or access token. Use a fine-grained token limited to this test repository with Contents read and write. Return here via the command palette → Git Live → Run live checks.";
 const hints = {
-    "wait-for-indexing": "Wait until all 3,000 sample notes are indexed.",
+    "wait-for-indexing": "Wait until all 9,000 sample notes are indexed.",
     "select-git-secret": "Select your device secret before running checks.",
     "git-already-enabled":
         "Turn off Git in Community plugins, leaving Git Live enabled, then prepare again.",
     "dirty-worktree":
-        "Extra or changed files detected. Nothing was pushed. Keep the report.",
+        "Extra or changed files detected. Keep the report and do not retry manually.",
     login: "Check the Git secret, token expiration and access to this repository.",
     "wasm-not-active":
         "Enable Git and Experimental libgit2 (WASM) in Git → Advanced, then reopen this vault.",
@@ -92,7 +99,7 @@ export default class LiveChecks extends Plugin {
         if (this.stopped) return;
         this.modal?.close();
         const modal = (this.modal = new Modal(this.app));
-        modal.setTitle("Git Live · 2.4");
+        modal.setTitle("Git Live · 2.5");
         const box = modal.contentEl;
         const text = (s) => box.createEl("p", { text: s });
         const button = (id, label, fn, primary = false) => {
@@ -110,7 +117,7 @@ export default class LiveChecks extends Plugin {
         if (note) text(note);
         if (kind === "prepare") {
             text(
-                "This disposable vault contains the experimental Git plugin and 3,000 sample notes. Wait for indexing. Prepare creates the local repository and turns on WASM here. No network requests are made during preparation."
+                "This disposable vault contains the experimental Git plugin and three sets of 3,000 sample notes. Wait for indexing. Prepare creates three local repositories and turns on WASM here. No network requests are made during preparation."
             );
             button(
                 "prepare",
@@ -123,7 +130,7 @@ export default class LiveChecks extends Plugin {
             text(
                 "The test fetches public branches and pushes generated commits to " +
                     fixture.url +
-                    " on live-phone. Use this vault only. Keep the app open and leave TestRepo untouched."
+                    " on live-wasm and live-js. Commit times and time zone offsets will be public. Leave this app in the foreground and all three sample folders untouched."
             );
             button("settings", "Open Git settings", () => {
                 this.app.setting.open();
@@ -132,7 +139,7 @@ export default class LiveChecks extends Plugin {
             button("run", "Run live checks", () => this.start("run"), true);
         } else if (kind === "reopen") {
             text(
-                "The public push was verified. Close Obsidian completely and reopen this vault before the final check. It reads the remote and scans the local files."
+                "Both public pushes were verified. Close Obsidian completely and reopen this vault before the final check. It reads the remote and scans the local files."
             );
             if (!this.justRan)
                 button(
@@ -179,6 +186,11 @@ export default class LiveChecks extends Plugin {
             "** · " +
             d.phase +
             "\n\n" +
+            (d.publication
+                ? Object.entries(d.publication)
+                      .map(([name, value]) => "- " + name + " · " + value)
+                      .join("\n") + "\n\n"
+                : "") +
             d.steps
                 .map((s) => "- " + s.name + " · " + s.ms + " ms")
                 .join("\n") +
@@ -204,12 +216,104 @@ export default class LiveChecks extends Plugin {
         this.data.phase = name;
         this.notice.setMessage("Git Live · " + name);
         await this.save("RUNNING");
+        const manager = this.app.plugins.getPlugin("obsidian-git")?.gitManager;
+        const before = manager?.metrics;
         const start = performance.now();
-        await fn();
-        this.data.steps.push({
-            name,
-            ms: Math.round((performance.now() - start) * 10) / 10,
-        });
+        const value = await fn();
+        const ms = Math.round((performance.now() - start) * 10) / 10;
+        const after = manager?.metrics;
+        const row = { name, ms };
+        if (before && after && after.reads > before.reads) {
+            row.reads = after.reads - before.reads;
+            row.readMs = Math.round((after.readMs - before.readMs) * 10) / 10;
+            row.hashMs = Math.round((after.hashMs - before.hashMs) * 10) / 10;
+        }
+        this.data.steps.push(row);
+        return value;
+    }
+    async compare(git, reopen) {
+        const targets = cases.filter((spec) => !spec.replay);
+        const tips = {};
+        if (!reopen) {
+            this.data.candidates = tips;
+            this.data.publication = Object.fromEntries(
+                targets.map((s) => [s.branch, "not started"])
+            );
+        }
+        const metrics = (this.data.metrics = {});
+        const activate = async (spec) => {
+            git.unloadPlugin();
+            git.settings.basePath = spec.folder;
+            git.localStorage.setWasmEnabled(spec.wasm);
+            await git.init({ fromReload: true });
+            check(git.gitReady, "manager-startup");
+        };
+        const run = async (spec, operation) => {
+            const step = (name, fn) => this.step(spec.name + " · " + name, fn);
+            await step(
+                operation === "run"
+                    ? "Manager startup"
+                    : operation + " startup",
+                () => activate(spec)
+            );
+            const checks = new Checks(git, spec, step);
+            const result = await new Promise((resolve) =>
+                git.promiseQueue.addTask(async () => {
+                    try {
+                        if (operation === "run") {
+                            const tip = await checks.run();
+                            if (!spec.replay) tips[spec.name] = tip;
+                        } else if (operation === "publish")
+                            await checks.publish(
+                                tips[spec.name],
+                                this.data.publication
+                            );
+                        else await checks.reopen();
+                        return { ok: true };
+                    } catch (error) {
+                        return { error };
+                    }
+                }, resolve)
+            );
+            if (!result?.ok)
+                throw result?.error ?? new CheckError("queue-error");
+            if (spec.wasm) {
+                const {
+                    reads,
+                    readMs,
+                    hashMs,
+                    statusHits,
+                    remaining,
+                    journalWrites,
+                    capacity,
+                } = git.gitManager.metrics;
+                metrics[spec.name + " " + operation] = {
+                    reads,
+                    readMs,
+                    hashMs,
+                    statusHits,
+                    remaining,
+                    journalWrites,
+                    capacity,
+                };
+            }
+        };
+        const original = git.settings.basePath;
+        const wasm = git.localStorage.getWasmEnabled();
+        check(original === cases[0].folder && wasm, "unexpected-settings");
+        try {
+            if (reopen) {
+                for (const spec of targets) await run(spec, "reopen");
+            } else {
+                // Verify both candidate histories and the isolated replay
+                // before either backend is allowed to push.
+                for (const spec of cases) await run(spec, "run");
+                for (const spec of targets) await run(spec, "publish");
+            }
+        } finally {
+            if (!this.stopped && git.settings.basePath !== original)
+                await activate(cases[0]);
+        }
     }
     async start(kind) {
         if (this.running) return;
@@ -223,7 +327,7 @@ export default class LiveChecks extends Plugin {
                     this.previous = null;
                     this.prefix = title;
                     this.data = {
-                        version: "2.4",
+                        version: "2.5",
                         obsidian: apiVersion,
                         phase: "Vault preparation",
                         steps: [],
@@ -234,7 +338,7 @@ export default class LiveChecks extends Plugin {
                 writing = false;
                 this.panel(
                     "run",
-                    "Prepared. WASM is enabled and automatic sync is off."
+                    "Prepared. The test switches engines automatically. Automatic sync is off."
                 );
                 return;
             }
@@ -252,7 +356,7 @@ export default class LiveChecks extends Plugin {
             this.previous = saved;
             this.prefix = reopen ? saved + "\n## Reopen\n\n" : title;
             this.data = {
-                version: "2.4",
+                version: "2.5",
                 obsidian: apiVersion,
                 phase: "Git startup",
                 steps: [],
@@ -260,29 +364,7 @@ export default class LiveChecks extends Plugin {
             writing = true;
             const git = this.app.plugins.getPlugin("obsidian-git");
             check(git && (await git.isAllInitialized()), "wasm-not-active");
-            const checks = new Checks(git, (name, fn) => this.step(name, fn));
-            const result = await new Promise((resolve) =>
-                git.promiseQueue.addTask(async () => {
-                    try {
-                        if (reopen) await checks.reopen();
-                        else this.data.tip = await checks.run();
-                        return { ok: true };
-                    } catch (error) {
-                        return { error };
-                    }
-                }, resolve)
-            );
-            if (!result?.ok)
-                throw result?.error ?? new CheckError("queue-error");
-            const { reads, statusHits, remaining, journalWrites, capacity } =
-                git.gitManager.metrics;
-            this.data.metrics = {
-                reads,
-                statusHits,
-                remaining,
-                journalWrites,
-                capacity,
-            };
+            await this.compare(git, reopen);
             await this.save("PASS");
             this.justRan = true;
             this.panel(
@@ -295,12 +377,19 @@ export default class LiveChecks extends Plugin {
                 kind === "run" &&
                 [
                     "Git startup",
-                    "Preflight",
-                    "Verified status",
-                    "Authenticated fetch",
+                    "WASM · Preflight",
+                    "WASM · Initial status",
+                    "WASM · Fetch",
                 ].includes(this.data?.phase);
             let detail =
                 hints[code] ?? "Keep the report and send it for diagnosis.";
+            if (
+                Object.values(this.data?.publication ?? {}).some(
+                    (v) => v !== "not started"
+                )
+            )
+                detail =
+                    "One or both branches may have changed. Send the report. Do not retry the push.";
             if (
                 writing &&
                 !(

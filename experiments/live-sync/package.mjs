@@ -15,7 +15,7 @@ import assert from "node:assert/strict";
 const [input, lib, output] = process.argv.slice(2).map((p) => resolve(p));
 const fixture = JSON.parse(readFileSync(join(input, "fixture.json")));
 const base = join(input, "seed");
-const vault = join(output, "Git Live 2.4");
+const vault = join(output, "Git Live 2.5");
 const settings = join(vault, ".obsidian");
 const regular = join(settings, "plugins/obsidian-git");
 const helper = join(settings, "plugins/git-live-checks");
@@ -50,11 +50,12 @@ const paths = execFileSync("git", ["-C", base, "ls-files", "-z"], {
 assert.equal(paths.length, 3000);
 mkdirSync(output, { recursive: true });
 mkdirSync(vault);
-for (const path of paths) {
-    const dest = join(vault, "TestRepo", path);
-    mkdirSync(join(dest, ".."), { recursive: true });
-    copyFileSync(join(base, path), dest);
-}
+for (const folder of ["TestRepo", "JsRepo", "Replay"])
+    for (const path of paths) {
+        const dest = join(vault, folder, path);
+        mkdirSync(join(dest, ".."), { recursive: true });
+        copyFileSync(join(base, path), dest);
+    }
 for (const dir of [regular, helper]) mkdirSync(dir, { recursive: true });
 for (const file of ["main.js", "styles.css", "manifest.json", "LICENSE"])
     copyFileSync(file, join(regular, file));
@@ -79,7 +80,7 @@ put(join(regular, "data.json"), {
 put(join(helper, "manifest.json"), {
     id: "git-live-checks",
     name: "Git Live",
-    version: "2.4.0",
+    version: "2.5.0",
     author: "Local experiment",
     description: "Guided checks on an isolated public test repository.",
     minAppVersion: "1.13.0",
@@ -114,8 +115,8 @@ await build({
 });
 execFileSync("node", ["--check", join(helper, "main.js")]);
 copyFileSync("experiments/live-sync/START.md", join(vault, "START HERE.md"));
-const zip = join(output, "Git-Live-2.4.zip");
+const zip = join(output, "Git-Live-2.5.zip");
 assert(!existsSync(zip), "Choose a fresh output directory");
-execFileSync("zip", ["-q", "-X", "-r", zip, "Git Live 2.4"], { cwd: output });
+execFileSync("zip", ["-q", "-X", "-r", zip, "Git Live 2.5"], { cwd: output });
 execFileSync("unzip", ["-tq", zip]);
 console.log(zip);

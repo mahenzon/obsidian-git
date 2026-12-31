@@ -5,8 +5,17 @@ import { requestUrl } from "obsidian";
 // from the network, the public repository, notes or the report.
 export const fixture = LIVE_FIXTURE;
 const f = fixture;
-const root = "TestRepo/";
-const phone = "live-phone";
+export const cases = [
+    { name: "WASM", folder: "TestRepo", branch: "live-wasm", wasm: true },
+    { name: "JS", folder: "JsRepo", branch: "live-js", wasm: false },
+    {
+        name: "Replay",
+        folder: "Replay",
+        branch: "live-replay",
+        wasm: true,
+        replay: true,
+    },
+];
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 export const check = (ok, code) => {
     if (!ok) throw new CheckError(code);
@@ -23,6 +32,11 @@ async function sha256(data) {
 }
 
 export async function provision(vault) {
+    // Check indexing and freshness of every copy before creating any Git data.
+    for (const { folder } of cases) await preflight(vault, folder + "/");
+    for (const spec of cases) await seed(vault.adapter, spec);
+}
+async function preflight(vault, root) {
     const a = vault.adapter;
     check(!(await a.exists(".git")), "wrong-vault");
     check(
@@ -33,12 +47,21 @@ export async function provision(vault) {
     check((await a.read(root + "Shared.md")) === f.shared, "changed-sample");
     for (const name of [".git", ".gitignore", "Media"])
         check(!(await a.exists(root + name)), "existing-repository");
+}
+async function seed(a, { folder, branch }) {
+    const root = folder + "/";
     const large = new Uint8Array(4 * 1024 * 1024);
     for (let i = 0; i < large.length; i++) large[i] = i & 255;
-    const files = Object.entries(f.seed).map(([name, value]) => [
-        name,
-        bytes(value),
-    ]);
+    const files = Object.entries(f.seed).map(([name, value]) => {
+        let data = bytes(value);
+        if (name === ".git/config" || name === ".git/HEAD") {
+            const text = new TextDecoder()
+                .decode(data)
+                .replaceAll("live-phone", branch);
+            data = new TextEncoder().encode(text).buffer;
+        }
+        return [name.replace("live-phone", branch), data];
+    });
     files.push(
         ["Media/large.bin", large.buffer],
         ["Media/peer.bin", new Uint8Array([0, 1, 2, 255]).buffer]
@@ -83,12 +106,37 @@ async function advertised() {
 }
 
 export class Checks {
-    constructor(git, step) {
+    constructor(git, spec, step) {
+        this.spec = spec;
+        this.root = spec.folder + "/";
         this.git = git;
         this.m = git.gitManager;
         this.v = git.app.vault;
         this.a = this.v.adapter;
         this.step = step;
+        // The standard JS client can honor proxy and push URL overrides.
+        // Pin every request from this disposable manager to the test remote.
+        if (!spec.wasm) {
+            const repo = this.m.getRepo.bind(this.m);
+            const allowed = new Set(
+                ["git-upload-pack", "git-receive-pack"].flatMap((service) => [
+                    f.url + "/" + service,
+                    f.url + "/info/refs?service=" + service,
+                ])
+            );
+            this.m.getRepo = () => {
+                const result = repo();
+                const request = result.http.request;
+                result.http.request = (options) => {
+                    check(allowed.has(options.url), "wrong-target");
+                    return request(options);
+                };
+                // A failed login ends this trial without a credential prompt
+                // in the middle of a measured operation.
+                result.onAuthFailure = async () => ({ cancel: true });
+                return result;
+            };
+        }
     }
     async scope(branch) {
         const p = this.git,
@@ -96,12 +144,12 @@ export class Checks {
         check(
             p.gitReady &&
                 m === p.gitManager &&
-                typeof m.audit === "function" &&
-                m.metrics,
-            "wasm-not-active"
+                (typeof m.audit === "function") === this.spec.wasm &&
+                !!m.metrics === this.spec.wasm,
+            "wrong-backend"
         );
         check(
-            p.settings.basePath === "TestRepo" &&
+            p.settings.basePath === this.spec.folder &&
                 !p.settings.gitDir &&
                 !p.settings.autoPullOnBoot &&
                 !p.settings.autoPullInterval &&
@@ -112,10 +160,12 @@ export class Checks {
         );
         const info = await m.branchInfo();
         check(
-            info.current === phone &&
+            info.current === this.spec.branch &&
                 info.remote === "origin" &&
                 info.tracking === "origin/" + branch &&
-                (await m.getRemoteUrl("origin")) === f.url,
+                (await m.getRemoteUrl("origin")) === f.url &&
+                !(await m.getConfig("remote.origin.pushurl")) &&
+                !(await m.getConfig("http.corsProxy")),
             "wrong-target"
         );
         check(
@@ -127,7 +177,7 @@ export class Checks {
     async select(branch) {
         check(Object.hasOwn(f.refs, branch), "unknown-branch");
         await this.m.setConfig(
-            "branch." + phone + ".merge",
+            "branch." + this.spec.branch + ".merge",
             "refs/heads/" + branch
         );
         await this.scope(branch);
@@ -142,7 +192,10 @@ export class Checks {
         return this.m.resolveRef("HEAD");
     }
     async clean(audit = false) {
-        const s = audit ? await this.m.audit() : await this.m.status();
+        const s =
+            audit && this.spec.wasm
+                ? await this.m.audit()
+                : await this.m.status();
         check(
             !s.verifying && !s.all.length && !s.conflicted.length,
             "dirty-worktree"
@@ -184,25 +237,30 @@ export class Checks {
         const parents = await this.commitAt(
             tip,
             f.trees.merge2,
-            "Merge upstream"
+            this.spec.wasm
+                ? "Merge upstream"
+                : "Merge branch 'origin/" +
+                      this.spec.branch +
+                      "' into " +
+                      this.spec.branch
         );
         check(
-            parents.length === 2 && parents[1] === f.refs[phone],
+            parents.length === 2 && parents[1] === f.refs[this.spec.branch],
             "merge-parents"
         );
-        await this.chain(parents[0], "replay", f.refs["live-rebase"]);
+        await this.chain(parents[0], "local", f.refs["live-ff"]);
         check(
-            (await this.a.read(root + "Shared.md")) === f.merged,
+            (await this.a.read(this.root + "Shared.md")) === f.merged,
             "merged-note"
         );
         check(
-            (await this.a.read(root + "Peer.md")) ===
+            (await this.a.read(this.root + "Peer.md")) ===
                 "Clean upstream for linear rebase\n",
             "peer-note"
         );
         check(
             (await sha256(
-                await this.a.readBinary(root + "Media/phone.bin")
+                await this.a.readBinary(this.root + "Media/phone.bin")
             )) === (await sha256(bytes(f.binary))),
             "phone-binary"
         );
@@ -210,12 +268,12 @@ export class Checks {
     async publishCheck(tip) {
         for (const ms of [0, 1500, 3500, 7000]) {
             if (ms) await wait(ms);
-            if ((await advertised()).get(phone) === tip) return;
+            if ((await advertised()).get(this.spec.branch) === tip) return;
         }
         throw new CheckError("push-not-confirmed");
     }
     async edit(second) {
-        const file = this.v.getFileByPath(root + "Shared.md");
+        const file = this.v.getFileByPath(this.root + "Shared.md");
         check(
             file &&
                 (await this.a.read(file.path)) ===
@@ -226,11 +284,15 @@ export class Checks {
         const names = ["Shared.md"];
         if (!second) {
             const path = "Media/phone.bin";
-            check(!(await this.a.exists(root + path)), "existing-attachment");
-            await this.v.createBinary(root + path, bytes(f.binary));
+            check(
+                !(await this.a.exists(this.root + path)),
+                "existing-attachment"
+            );
+            await this.v.createBinary(this.root + path, bytes(f.binary));
             names.push(path);
         }
-        const s = await this.m.status();
+        const label = second ? "Note" : "Note and binary";
+        const s = await this.step(label + " status", () => this.m.status());
         check(
             !s.verifying &&
                 !s.staged.length &&
@@ -240,10 +302,12 @@ export class Checks {
                 ),
             "unexpected-selection"
         );
-        const count = await this.m.commitAll({
-            status: s,
-            message: second ? "Phone edit two" : "Phone edit one",
-        });
+        await this.step(label + " stage", () => this.m.stageAll({ status: s }));
+        const count = await this.step(label + " commit", () =>
+            this.m.commit({
+                message: second ? "Phone edit two" : "Phone edit one",
+            })
+        );
         check(count === names.length, "commit-count");
         await this.clean();
     }
@@ -260,8 +324,9 @@ export class Checks {
             for (const [name, id] of Object.entries(f.refs))
                 check(refs.get(name) === id, "upstream-moved");
         });
-        await step("Verified status", async () => this.clean(true));
-        await step("Authenticated fetch", async () => {
+        await step("Initial status", () => this.clean(true));
+        await step("Warm status", () => this.clean());
+        await step("Fetch", async () => {
             await m.fetch();
             check(
                 (await m.resolveRef("refs/remotes/origin/live-ff")) ===
@@ -269,23 +334,26 @@ export class Checks {
                 "fetch-tip"
             );
         });
-        await step("Fast-forward and attachments", async () => {
+        await step("Fast-forward pull", async () => {
             check(
                 (await m.pull()).status === "updated" &&
                     (await this.head()) === f.refs["live-ff"],
                 "ff-tip"
             );
+        });
+        await step("Verify incoming files", async () => {
             check(
-                !(await this.a.exists(root + "Old.md")) &&
-                    !(await this.a.exists(root + "Remove.md")) &&
-                    (await this.a.read(root + "Moved.md")) === "Rename me\n" &&
-                    (await this.a.read(root + "Incoming.md")) ===
+                !(await this.a.exists(this.root + "Old.md")) &&
+                    !(await this.a.exists(this.root + "Remove.md")) &&
+                    (await this.a.read(this.root + "Moved.md")) ===
+                        "Rename me\n" &&
+                    (await this.a.read(this.root + "Incoming.md")) ===
                         "New on the peer\n",
                 "incoming-files"
             );
             check(
                 (await sha256(
-                    await this.a.readBinary(root + "Media/peer.bin")
+                    await this.a.readBinary(this.root + "Media/peer.bin")
                 )) === f.incoming,
                 "incoming-binary"
             );
@@ -293,79 +361,143 @@ export class Checks {
         });
         const old = git.localStorage.getWasmRebase();
         try {
-            await step("Two local commits", async () => {
-                await this.edit(false);
-                await this.edit(true);
-                await this.chain(await this.head(), "local", f.refs["live-ff"]);
-            });
+            await this.edit(false);
+            await this.edit(true);
             const before = await this.head();
-            await step("Conflicts preserve local changes", async () => {
-                await this.select("live-conflict");
-                for (const rebase of [false, true]) {
-                    git.localStorage.setWasmRebase(rebase);
-                    let stopped = false;
-                    try {
-                        await m.pull();
-                    } catch (e) {
-                        if (!String(e).includes("Integration conflict"))
-                            throw e;
-                        stopped = true;
-                    }
-                    check(
-                        stopped &&
-                            (await this.head()) === before &&
-                            (await this.a.read(root + "Shared.md")) ===
-                                f.second,
-                        "conflict-overwrite"
-                    );
-                    await this.clean();
-                }
-            });
-            await step("Linear rebase and backup", async () => {
-                await this.select("live-rebase");
-                git.localStorage.setWasmRebase(true);
-                check((await m.pull()).status === "updated", "rebase");
-                await this.chain(
-                    await this.head(),
-                    "replay",
-                    f.refs["live-rebase"]
-                );
-                check(
-                    (
-                        await this.a.read(
-                            root + ".git/refs/obsidian-backup/" + before
-                        )
-                    ).trim() === before,
-                    "backup"
-                );
-                await this.clean();
-            });
-            await step("Same-note merge", async () => {
-                await this.select(phone);
-                git.localStorage.setWasmRebase(false);
+            await this.chain(before, "local", f.refs["live-ff"]);
+            if (this.spec.replay) {
+                await this.replay(before);
+                return;
+            }
+            git.localStorage.setWasmRebase(false);
+            await step("Fetch merge target", () =>
+                this.select(this.spec.branch)
+            );
+            await step("Same-note merge pull", async () => {
                 check((await m.pull()).status === "updated", "merge");
-                await this.merged(await this.head());
+            });
+            const tip = await this.head();
+            await step("Verify merge", async () => {
+                await this.merged(tip);
                 await this.clean();
             });
+            return tip;
         } finally {
             git.localStorage.setWasmRebase(old);
         }
-        const tip = await this.head();
+    }
+    async replay(before) {
+        const { m, git, step } = this;
+        await step("Conflicts preserve local changes", async () => {
+            await this.select("live-conflict");
+            for (const rebase of [false, true]) {
+                git.localStorage.setWasmRebase(rebase);
+                let stopped = false;
+                try {
+                    await m.pull();
+                } catch (e) {
+                    if (!String(e).includes("Integration conflict")) throw e;
+                    stopped = true;
+                }
+                check(
+                    stopped &&
+                        (await this.head()) === before &&
+                        (await this.a.read(this.root + "Shared.md")) ===
+                            f.second,
+                    "conflict-overwrite"
+                );
+                await this.clean();
+            }
+        });
+        await step("Linear rebase and backup", async () => {
+            await this.select("live-rebase");
+            git.localStorage.setWasmRebase(true);
+            check((await m.pull()).status === "updated", "rebase");
+            await this.chain(
+                await this.head(),
+                "replay",
+                f.refs["live-rebase"]
+            );
+            check(
+                (
+                    await this.a.read(
+                        this.root + ".git/refs/obsidian-backup/" + before
+                    )
+                ).trim() === before,
+                "backup"
+            );
+            await this.clean();
+        });
+        await step("Interrupted write recovery", () => this.recovery());
+    }
+    // Exercise the real durable journal in the third, local-only checkout.
+    // Interrupt only a generated file. Nothing here can be pushed.
+    async recovery() {
+        const journal = this.m.repo.journal;
+        const path = "Recovery.md",
+            full = this.root + path;
+        check(
+            this.spec.replay && !(await this.a.exists(full)),
+            "recovery-path"
+        );
+        const original = this.a.writeBinary;
+        let interrupted = false;
+        try {
+            this.a.writeBinary = async function (p, ...args) {
+                if (p === full) {
+                    interrupted = true;
+                    throw Error("test interruption");
+                }
+                return original.call(this, p, ...args);
+            };
+            await journal.commit({
+                guards: [],
+                changes: [
+                    {
+                        path,
+                        before: null,
+                        after: new TextEncoder().encode("test recovery\n")
+                            .buffer,
+                    },
+                ],
+            });
+        } catch (e) {
+            if (!interrupted) throw e;
+        } finally {
+            this.a.writeBinary = original;
+        }
+        check(interrupted && journal.pending, "missing-journal");
+        await journal.recover();
+        check(
+            !journal.pending && (await this.a.read(full)) === "test recovery\n",
+            "recovery"
+        );
+    }
+    async publish(tip, publication) {
+        const { m, step } = this;
+        const phone = this.spec.branch;
+        check(
+            !this.spec.replay && ["live-js", "live-wasm"].includes(phone),
+            "wrong-target"
+        );
         await step("Check outgoing trees", async () => {
             await this.scope(phone);
             await this.merged(tip);
             check(
-                (await advertised()).get(phone) === f.refs[phone],
+                (await advertised()).get(this.spec.branch) ===
+                    f.refs[this.spec.branch],
                 "upstream-moved"
             );
         });
-        await step("Push to live-phone", async () => {
-            check((await this.head()) === tip, "branch-changed");
-            await this.scope(phone);
+        check((await this.head()) === tip, "branch-changed");
+        await this.scope(phone);
+        publication[phone] = "unconfirmed";
+        await step("Push", async () => {
             check((await m.push()).status === "pushed", "push-status");
         });
         await step("Read back public branch", async () => {
             await this.publishCheck(tip);
+            publication[phone] = "verified";
             await m.fetch();
             check(
                 (await m.resolveRef("refs/remotes/origin/" + phone)) === tip,
@@ -377,7 +509,7 @@ export class Checks {
     }
     async reopen() {
         await this.step("Reopen and verify", async () => {
-            await this.scope(phone);
+            await this.scope(this.spec.branch);
             const tip = await this.head();
             await this.merged(tip);
             await this.publishCheck(tip);

@@ -21,13 +21,16 @@ assert(
         "--wrong-remote",
         "--no-secret",
         "--extra-commit",
+        "--js-proxy",
+        "--js-pushurl",
+        "--second-timeout",
     ].includes(mode)
 );
 const f = JSON.parse(fs.readFileSync(join(fixture, "fixture.json")));
 const dir = fs.mkdtempSync(join(kit, "run-"));
 console.log(dir);
-execFileSync("unzip", ["-q", join(kit, "Git-Live-2.4.zip"), "-d", dir]);
-const vault = join(dir, "Git Live 2.4"),
+execFileSync("unzip", ["-q", join(kit, "Git-Live-2.5.zip"), "-d", dir]);
+const vault = join(dir, "Git Live 2.5"),
     profile = join(dir, "profile"),
     remote = join(dir, "remote.git");
 fs.mkdirSync(profile);
@@ -62,11 +65,7 @@ const server = createServer(async (req, res) => {
             "/remote.git/" + (get ? "info/refs" : service)
         );
         if (
-            !(
-                get &&
-                service === "git-upload-pack" &&
-                !req.headers.authorization
-            ) &&
+            !(service === "git-upload-pack" && !req.headers.authorization) &&
             (mode === "--denied" || req.headers.authorization !== auth)
         ) {
             rejected++;
@@ -149,6 +148,30 @@ function instrument({ mode, dir, vault, regular }) {
             get useSimpleGit() {
                 return false;
             }
+            async init(opts) {
+                await super.init(opts);
+                const m = this.gitManager;
+                if (
+                    mode === "--second-timeout" &&
+                    this.settings.basePath === "JsRepo"
+                ) {
+                    const push = m.push.bind(m);
+                    m.push = async () => {
+                        await push();
+                        throw Error("simulated timeout");
+                    };
+                }
+                if (mode === "--extra-commit") {
+                    const commit = m.commit.bind(m);
+                    m.commit = (opts) =>
+                        commit({ ...opts, message: "Unexpected message" });
+                }
+                if (mode === "--github-read")
+                    m.push = async () => {
+                        log("push intercepted");
+                        throw Error("NO PUSH");
+                    };
+            }
             async onload() {
                 await super.onload();
                 this.settings.gitServerPasswordSecret = "fixture-test";
@@ -196,6 +219,14 @@ function instrument({ mode, dir, vault, regular }) {
                                 "Git startup " +
                                     this.modal?.contentEl.textContent
                             );
+                        if (mode === "--js-proxy" || mode === "--js-pushurl") {
+                            fs.appendFileSync(
+                                vault + "/JsRepo/.git/config",
+                                mode === "--js-proxy"
+                                    ? "\n[http]\n\tcorsProxy = https://invalid.example\n"
+                                    : '\n[remote "origin"]\n\tpushurl = https://invalid.example/other.git\n'
+                            );
+                        }
                         if (mode === "--no-secret")
                             p.settings.gitServerPasswordSecret = "";
                         if (mode === "--wrong-remote")
@@ -203,27 +234,23 @@ function instrument({ mode, dir, vault, regular }) {
                                 "remote.origin.url",
                                 "https://github.com/invalid/wrong.git"
                             );
-                        if (mode === "--extra-commit") {
-                            const m = p.gitManager;
-                            const original = m.commitAll.bind(m);
-                            m.commitAll = async (opts) =>
-                                original({
-                                    ...opts,
-                                    message: "Unexpected message",
-                                });
-                        }
                         if (mode === "--dirty")
                             await this.app.vault.create(
                                 "TestRepo/extra.md",
                                 "private marker"
                             );
-                        if (mode === "--github-read")
-                            p.gitManager.push = async () => {
-                                log("push intercepted");
-                                throw Error("NO PUSH");
-                            };
                         await this.show();
                         await button("run");
+                    } else if (mode === "--second-timeout") {
+                        if (
+                            !this.modal?.contentEl.querySelector(
+                                '[data-live="report"]'
+                            ) ||
+                            this.modal.contentEl.querySelector(
+                                '[data-live="run"],[data-live="reopen"]'
+                            )
+                        )
+                            throw Error("unexpected retry");
                     } else await button("reopen");
                     while (this.running) await wait(100);
                     log(this.modal?.contentEl.textContent);
@@ -236,6 +263,14 @@ function instrument({ mode, dir, vault, regular }) {
                     fs.writeFileSync(dir + "/failed", "error");
                 }
             });
+        }
+        async step(name, fn) {
+            try {
+                return await super.step(name, fn);
+            } catch (error) {
+                log("debug " + String(error.stack || error).slice(0, 600));
+                throw error;
+            }
         }
         async save(state, code) {
             log(this.data.phase + " " + state + " " + (code || ""));
@@ -292,7 +327,10 @@ for (const name of ["obsidian-git", "git-live-checks"]) {
             ");\n"
     );
 }
-for (const stage of mode === "local" ? ["first", "second"] : ["first"]) {
+let stoppedReport;
+for (const stage of ["local", "--second-timeout"].includes(mode)
+    ? ["first", "second"]
+    : ["first"]) {
     const out = join(dir, stage);
     const fd = fs.openSync(join(dir, stage + ".log"), "w");
     const child = spawn(
@@ -311,7 +349,7 @@ for (const stage of mode === "local" ? ["first", "second"] : ["first"]) {
             !fs.existsSync(out) &&
             !fs.existsSync(join(dir, "failed")) &&
             child.exitCode === null &&
-            Date.now() - start < 100000
+            Date.now() - start < 180000
         )
             await delay(250);
         console.log(fs.readFileSync(join(dir, "trace"), "utf8").slice(-1200));
@@ -325,7 +363,7 @@ for (const stage of mode === "local" ? ["first", "second"] : ["first"]) {
             /\/Users|loopback-only|fixture-test|private marker|@|https?:|Authorization/
         );
         if (mode === "--github-read") {
-            assert.equal(result.phase, "Push to live-phone");
+            assert.equal(result.phase, "WASM · Push");
             assert(
                 fs
                     .readFileSync(join(dir, "trace"), "utf8")
@@ -337,6 +375,24 @@ for (const stage of mode === "local" ? ["first", "second"] : ["first"]) {
                 mode === "--no-secret" ? "select-git-secret" : "wrong-target"
             );
             assert.equal(accepted + rejected, 0);
+        } else if (mode === "--js-proxy" || mode === "--js-pushurl") {
+            assert.equal(result.phase, "JS · Preflight");
+            assert.equal(result.error, "wrong-target");
+        } else if (mode === "--second-timeout") {
+            if (stage === "first") {
+                assert.equal(result.state, "STOPPED");
+                assert.deepEqual(result.publication, {
+                    "live-wasm": "verified",
+                    "live-js": "unconfirmed",
+                });
+                assert.equal(result.error, "timeout");
+                stoppedReport = report;
+            } else assert.equal(report, stoppedReport);
+            for (const branch of ["live-wasm", "live-js"])
+                assert.equal(
+                    git(remote, "rev-parse", branch + "^{tree}"),
+                    f.trees.merge2
+                );
         } else if (mode === "--extra-commit") {
             assert.equal(result.error, "unexpected-commit");
         } else if (mode === "--dirty")
@@ -346,22 +402,68 @@ for (const stage of mode === "local" ? ["first", "second"] : ["first"]) {
             assert(rejected === 1);
         } else {
             assert.equal(result.state, "PASS");
-            assert.equal(result.steps.length, stage === "first" ? 11 : 1);
-            const work = join(vault, "TestRepo");
-            assert.equal(git(work, "status", "--porcelain"), "");
+            for (const [label, folder, branch] of [
+                ["WASM", "TestRepo", "live-wasm"],
+                ["JS", "JsRepo", "live-js"],
+            ]) {
+                const work = join(vault, folder);
+                assert.equal(git(work, "status", "--porcelain"), "");
+                assert.equal(
+                    git(remote, "rev-parse", branch + "^{tree}"),
+                    f.trees.merge2
+                );
+                assert.equal(
+                    git(work, "rev-parse", "HEAD"),
+                    git(remote, "rev-parse", branch)
+                );
+                git(work, "fsck", "--strict", "--no-dangling");
+                if (stage === "first") {
+                    assert.equal(
+                        result.candidates[label],
+                        git(remote, "rev-parse", branch)
+                    );
+                    assert.equal(result.publication[branch], "verified");
+                    const row = (name) =>
+                        result.steps.find(
+                            (s) => s.name === label + " · " + name
+                        );
+                    for (const name of [
+                        "Manager startup",
+                        "Initial status",
+                        "Warm status",
+                        "Fetch",
+                        "Fast-forward pull",
+                        "Note stage",
+                        "Note commit",
+                        "Same-note merge pull",
+                        "Push",
+                    ])
+                        assert(row(name));
+                }
+            }
+            if (stage === "first") {
+                const conflicts = result.steps.find(
+                    (s) =>
+                        s.name === "Replay · Conflicts preserve local changes"
+                );
+                assert(conflicts && conflicts.reads < 100);
+                assert(
+                    result.steps.some(
+                        (s) => s.name === "Replay · Interrupted write recovery"
+                    )
+                );
+            }
             assert.equal(
-                git(remote, "rev-parse", "live-phone^{tree}"),
-                f.trees.merge2
+                git(join(vault, "Replay"), "rev-parse", "HEAD^{tree}"),
+                f.trees.replay2
             );
-            assert.equal(
-                git(work, "rev-parse", "HEAD"),
-                git(remote, "rev-parse", "live-phone")
-            );
-            git(work, "fsck", "--strict", "--no-dangling");
             git(remote, "fsck", "--strict", "--no-dangling");
         }
         for (const [name, id] of Object.entries(f.refs))
-            if (mode !== "local" || name !== "live-phone")
+            if (
+                !["local", "--second-timeout"].includes(mode) ||
+                !["live-js", "live-wasm"].includes(name)
+            )
                 assert.equal(git(remote, "rev-parse", name), id);
     } finally {
         if (child.exitCode === null && child.signalCode === null) {
