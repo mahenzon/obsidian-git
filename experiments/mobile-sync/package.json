@@ -1,0 +1,9 @@
+{
+    "private": true,
+    "type": "module",
+    "name": "obsidian-git-lab",
+    "version": "0.0.0",
+    "dependencies": {
+        "classic-level": "^3.0.0"
+    }
+}
