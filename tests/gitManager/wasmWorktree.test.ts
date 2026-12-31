@@ -327,6 +327,63 @@ describe("Mobile file verification", () => {
         expect((await t.status()).changed).toHaveLength(1);
         t.dispose();
     });
+    it("drains the worker and sibling reads when a prefetched file disappears", async () => {
+        const { open, adapter, hashes, disk } = fixture(100);
+        const t = open();
+        await t.status(undefined, true);
+        let finish!: () => void, fail!: () => void;
+        const slow = new Promise<ArrayBuffer>((resolve) => {
+            finish = () => resolve(new ArrayBuffer(1));
+        });
+        const failure = new Promise<string[]>((_, reject) => {
+            fail = () => reject(Error("worker failed"));
+        });
+        hashes.mockImplementationOnce(() => failure);
+        const read = adapter.readBinary.getMockImplementation()!;
+        adapter.readBinary.mockImplementation((p) => {
+            if (p === "16.md") return slow;
+            if (p === "17.md") {
+                disk.delete(p);
+                throw Error("gone");
+            }
+            return read(p);
+        });
+        let done = false;
+        const scan = t.verifyNext().finally(() => {
+            done = true;
+        });
+        await vi.waitFor(() => expect(disk.has("17.md")).toBe(false));
+        expect(done).toBe(false);
+        fail();
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        expect(done).toBe(false);
+        finish();
+        await expect(scan).rejects.toThrow("worker failed");
+        expect(t.remaining).toBe(100);
+        t.dispose();
+    });
+    it("bounds simultaneous reads and preserves hash order when reads finish out of order", async () => {
+        const { open, adapter, disk } = fixture(120);
+        const t = open();
+        disk.set("0.md", "b");
+        const read = adapter.readBinary.getMockImplementation()!;
+        let active = 0,
+            peak = 0;
+        adapter.readBinary.mockImplementation(async (p) => {
+            peak = Math.max(peak, ++active);
+            await new Promise((resolve) =>
+                setTimeout(resolve, p === "0.md" ? 6 : 1)
+            );
+            active--;
+            return read(p);
+        });
+        expect((await t.status()).changed.map((row) => row.path)).toEqual([
+            "0.md",
+        ]);
+        expect(peak).toBe(16);
+        expect(active).toBe(0);
+        t.dispose();
+    });
     it("prefetches only one batch and keeps the worker serialized", async () => {
         const { open, adapter, hashes, disk } = fixture(200);
         const t = open();

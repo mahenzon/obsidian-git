@@ -12,6 +12,12 @@ import {
 
 type Stamp = [string, string];
 const verificationInterval = 5 * 60_000;
+const readConcurrency = 16;
+class MissingFile extends Error {
+    constructor(readonly path: string) {
+        super("File disappeared during verification. Refresh Git status.");
+    }
+}
 const maxFileBytes = 16 * 1024 * 1024;
 function checkSize(size: number) {
     if (size > maxFileBytes)
@@ -165,15 +171,10 @@ export class Worktree {
                 await this.compare(files, (_, hash) => hashes.push(hash), 16);
             } catch (error) {
                 // A delete can race the adapter before Obsidian emits its event.
-                for (const path of files) {
-                    const full = this.repo.root + path;
-                    if (!(await this.app.vault.adapter.exists(full))) {
-                        this.dirty(full, true);
-                        queue.delete(path);
-                        return true;
-                    }
-                }
-                throw error;
+                if (!(error instanceof MissingFile)) throw error;
+                this.dirty(this.repo.root + error.path, true);
+                queue.delete(error.path);
+                return true;
             }
             if (queue !== this.verification || this.disposed) return false;
             files.forEach((path, i) => {
@@ -210,15 +211,30 @@ export class Worktree {
     }
     private async readFiles(paths: string[]) {
         const start = performance.now();
-        const data = await Promise.all(
-            paths.map(async (path): Promise<[string, ArrayBuffer]> => {
-                const bytes = await this.app.vault.adapter.readBinary(
-                    this.repo.root + path
-                );
-                checkSize(bytes.byteLength);
-                return [path, bytes];
-            })
-        );
+        // Keep a small number of reads in flight, refilling each slot as it
+        // completes. Drain all slots before returning or reporting a deletion.
+        const a = this.app.vault.adapter;
+        const data: [string, ArrayBuffer][] = [];
+        let cursor = 0;
+        let missing: string | undefined;
+        const slots = paths.slice(0, readConcurrency);
+        await readAll(slots, async () => {
+            while (cursor < paths.length) {
+                const i = cursor++;
+                const path = paths[i]!;
+                const full = this.repo.root + path;
+                try {
+                    const bytes = await a.readBinary(full);
+                    checkSize(bytes.byteLength);
+                    data[i] = [path, bytes];
+                } catch (error) {
+                    cursor = paths.length;
+                    if (await a.exists(full)) throw error;
+                    missing = path;
+                }
+            }
+        });
+        if (missing) throw new MissingFile(missing);
         this.readMs += performance.now() - start;
         this.reads += data.length;
         return data;
@@ -250,10 +266,15 @@ export class Worktree {
             const ahead =
                 next.names.length && current.size + next.size <= batchBytes;
             if (ahead) this.overlaps++;
-            const [hashes, prefetched] = await Promise.all([
+            const [hashed, readAhead] = await Promise.allSettled([
                 this.hash(data),
                 ahead ? this.readFiles(next.names) : undefined,
             ]);
+            // A concurrent deletion must never mask a failed worker.
+            if (hashed.status === "rejected") throw hashed.reason;
+            if (readAhead.status === "rejected") throw readAhead.reason;
+            const hashes = hashed.value,
+                prefetched = readAhead.value;
             current.names.forEach((name, i) => visit(name, hashes[i]!));
             if (!next.names.length) break;
             data = prefetched ?? (await this.readFiles(next.names));
@@ -354,15 +375,20 @@ export class Worktree {
         if (this.disposed) throw Error("Git manager unloaded");
         const paths = listing.value;
         const listed = performance.now();
-        if (
-            paths.some((p) => /(^|\/)\.gitattributes$/.test(p)) ||
-            (await this.app.vault.adapter.exists(
-                this.repo.root + ".git/info/attributes"
-            ))
-        )
+        if (paths.some((p) => /(^|\/)\.gitattributes$/.test(p)))
             throw Error("Git attributes require the standard backend.");
+        const [attributes, ignores] = await Promise.allSettled([
+            this.app.vault.adapter.exists(
+                this.repo.root + ".git/info/attributes"
+            ),
+            this.ignores(paths),
+        ]);
+        if (attributes.status === "rejected") throw attributes.reason;
+        if (attributes.value)
+            throw Error("Git attributes require the standard backend.");
+        if (ignores.status === "rejected") throw ignores.reason;
         const { indexEntries, stagedFiles, untracked } =
-            await this.repo.inspect(paths, await this.ignores(paths));
+            await this.repo.inspect(paths, ignores.value);
         const inspected = performance.now();
         const files = new Set(paths);
         const working = new Map<string, string>();
