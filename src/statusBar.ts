@@ -291,8 +291,12 @@ export class StatusBar {
                 : "Git is ready";
         }
 
+        const verifying = this.plugin.cachedStatus?.verifying;
         if (offlineMode) {
             setIcon(this.iconEl, "globe");
+        } else if (verifying) {
+            this.statusBarEl.ariaLabel = "Git is verifying files on disk";
+            setIcon(this.iconEl, "clock");
         } else {
             setIcon(this.iconEl, "check");
         }
@@ -301,7 +305,9 @@ export class StatusBar {
             this.plugin.cachedStatus
         ) {
             this.textEl.setText(
-                this.plugin.cachedStatus.changed.length.toString()
+                verifying
+                    ? "…"
+                    : this.plugin.cachedStatus.changed.length.toString()
             );
         } else {
             this.textEl.empty();

@@ -1,3 +1,4 @@
+import { WasmGit } from "./gitManager/wasm/manager";
 import { Notice, TFolder, WorkspaceLeaf } from "obsidian";
 import { HISTORY_VIEW_CONFIG, SOURCE_CONTROL_VIEW_CONFIG } from "./constants";
 import { SimpleGit } from "./gitManager/simpleGit";
@@ -8,6 +9,28 @@ import { togglePreviewHunk } from "./editor/signs/tooltip";
 
 export function addCommmands(plugin: ObsidianGit) {
     const app = plugin.app;
+    plugin.addCommand({
+        id: "audit-wasm-status",
+        name: "Verify all files from disk (WASM)",
+        checkCallback: (checking) => {
+            const manager = plugin.gitManager;
+            if (!plugin.gitReady || !(manager instanceof WasmGit)) return false;
+            if (!checking)
+                plugin.promiseQueue.addTask(async () => {
+                    try {
+                        const status = await manager.audit();
+                        new Notice(
+                            "Verified files. Changes found: " +
+                                status.all.length
+                        );
+                        plugin.app.workspace.trigger("obsidian-git:refresh");
+                    } catch (error) {
+                        plugin.displayError(error);
+                    }
+                });
+            return true;
+        },
+    });
 
     plugin.addCommand({
         id: "edit-gitignore",

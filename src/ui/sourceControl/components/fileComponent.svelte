@@ -55,8 +55,9 @@
 
     function stage(event: MouseEvent) {
         event.stopPropagation();
+        const path = change.path;
         view.plugin.promiseQueue.addTask(() =>
-            view.plugin.gitActions.stage(change.path, false)
+            view.plugin.gitActions.stage(path, false)
         );
     }
 
@@ -71,8 +72,9 @@
 
     function discard(event: MouseEvent) {
         event.stopPropagation();
+        const selected = change;
         view.plugin.promiseQueue.addTask(() =>
-            view.plugin.gitActions.discardFile(change)
+            view.plugin.gitActions.discardFile(selected)
         );
     }
 </script>

@@ -149,6 +149,8 @@ export interface Author {
 }
 
 export interface Status {
+    /** The file list is provisional until disk verification finishes. */
+    verifying?: boolean;
     all: FileStatusResult[];
     changed: FileStatusResult[];
     staged: FileStatusResult[];

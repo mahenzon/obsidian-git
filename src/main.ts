@@ -25,7 +25,7 @@ import {
     SPLIT_DIFF_VIEW_CONFIG,
 } from "./constants";
 import type { GitManager } from "./gitManager/gitManager";
-import { IsomorphicGit } from "./gitManager/isomorphicGit";
+import { mobileManager } from "./gitManager/wasm/manager";
 import { SimpleGit } from "./gitManager/simpleGit";
 import { LocalStorageSettings } from "./setting/localStorageSettings";
 import { GitServerPassword } from "./setting/gitServerPassword";
@@ -109,10 +109,15 @@ export default class ObsidianGit extends Plugin {
         this.statusBar?.display();
     }
 
-    async updateCachedStatus(): Promise<Status> {
+    async updateCachedStatus(allowPending = false): Promise<Status> {
         this.unpushedCommits = undefined;
         this.app.workspace.trigger("obsidian-git:loading-status");
-        this.cachedStatus = await this.gitManager.status();
+        // A preview can finish while a command is waiting for branch info.
+        // Return this request's own status even if another refresh updates the cache.
+        const status = await this.gitManager.status(
+            allowPending ? { allowPending } : undefined
+        );
+        this.cachedStatus = status;
         const newMergeInProgress = await this.gitManager.isMergeInProgress();
         const newRebaseInProgress = await this.gitManager.isRebaseInProgress();
         this.setPluginState({
@@ -125,7 +130,7 @@ export default class ObsidianGit extends Plugin {
             "obsidian-git:status-changed",
             this.cachedStatus
         );
-        return this.cachedStatus;
+        return status;
     }
 
     getUnpushedCommits(): Promise<number> {
@@ -161,11 +166,14 @@ export default class ObsidianGit extends Plugin {
         );
 
         if (
+            this.cachedStatus?.verifying ||
             this.settings.changedFilesInStatusBar ||
             gitViews.some((leaf) => !(leaf.isDeferred ?? false)) ||
             historyViews.some((leaf) => !(leaf.isDeferred ?? false))
         ) {
-            await this.updateCachedStatus().catch((e) => this.displayError(e));
+            await this.updateCachedStatus(true).catch((e) =>
+                this.displayError(e)
+            );
         }
 
         this.app.workspace.trigger("obsidian-git:refreshed");
@@ -598,7 +606,11 @@ export default class ObsidianGit extends Plugin {
                 this.gitManager = manager;
                 await nativeManager.setGitInstance();
             } else {
-                manager = new IsomorphicGit(this);
+                manager = await mobileManager(this);
+                if (!isCurrent()) {
+                    manager.unload();
+                    return;
+                }
                 this.gitManager = manager;
             }
             if (!isCurrent()) return;

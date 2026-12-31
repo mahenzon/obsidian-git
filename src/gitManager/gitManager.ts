@@ -38,7 +38,10 @@ export abstract class GitManager {
         }
     }
 
-    abstract status(opts?: { path?: string }): Promise<Status>;
+    abstract status(opts?: {
+        path?: string;
+        allowPending?: boolean;
+    }): Promise<Status>;
 
     abstract selectAutoCommitFiles(
         status: Status,

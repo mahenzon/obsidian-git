@@ -46,6 +46,19 @@ export class LocalStorageSettings {
         localStorage.removeItem(this.prefix + "password");
     }
 
+    getWasmEnabled(): boolean {
+        return this.app.loadLocalStorage(this.prefix + "wasm") === "true";
+    }
+    setWasmEnabled(value: boolean) {
+        this.app.saveLocalStorage(this.prefix + "wasm", String(value));
+    }
+    getWasmRebase(): boolean {
+        return this.app.loadLocalStorage(this.prefix + "wasmRebase") === "true";
+    }
+    setWasmRebase(value: boolean) {
+        this.app.saveLocalStorage(this.prefix + "wasmRebase", String(value));
+    }
+
     getUsername(): string | null {
         return this.app.loadLocalStorage(this.prefix + "username") as
             string | null;

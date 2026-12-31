@@ -750,6 +750,44 @@ export class ObsidianGitSettingsTab extends PluginSettingTab {
                 desc: "Repository paths, Git environment, and device options.",
                 items: [
                     {
+                        name: "Experimental libgit2 (WASM)",
+                        desc: "This device only. Restart after changing. Use a disposable repository. Sync supports GitHub HTTPS. Disable to switch back to JavaScript.",
+                        visible: mobile,
+                        render: (setting) => {
+                            setting.addToggle((toggle) =>
+                                toggle
+                                    .setValue(
+                                        this.plugin.localStorage.getWasmEnabled()
+                                    )
+                                    .onChange((value) =>
+                                        this.plugin.localStorage.setWasmEnabled(
+                                            value
+                                        )
+                                    )
+                            );
+                        },
+                    },
+                    {
+                        name: "Rebase linear commits on pull (WASM)",
+                        desc: "This device only. Keep a backup ref before replay. A conflict stops the pull without changing the branch.",
+                        visible: () =>
+                            mobile() &&
+                            this.plugin.localStorage.getWasmEnabled(),
+                        render: (setting) => {
+                            setting.addToggle((toggle) =>
+                                toggle
+                                    .setValue(
+                                        this.plugin.localStorage.getWasmRebase()
+                                    )
+                                    .onChange((value) =>
+                                        this.plugin.localStorage.setWasmRebase(
+                                            value
+                                        )
+                                    )
+                            );
+                        },
+                    },
+                    {
                         ...this.toggle(
                             "Update submodules",
                             "updateSubmodules",

@@ -156,6 +156,11 @@
         if (hasConflicts) {
             return "Resolve conflicts before committing";
         }
+        if (status?.verifying) {
+            return sync
+                ? "Verify files, then commit and sync"
+                : "Verifying files on disk…";
+        }
         if (mergeInProgress && !hasChanges) {
             return sync ? "Finish merge and sync" : "Finish merge";
         }
@@ -281,9 +286,8 @@
             loading = false;
             return;
         }
-        unPushedCommits = await plugin.getUnpushedCommits();
-
-        status = plugin.cachedStatus;
+        const snapshot = plugin.cachedStatus;
+        status = snapshot;
         mergeInProgress = plugin.state.mergeInProgress;
         rebaseInProgress = plugin.state.rebaseInProgress;
         loading = false;
@@ -349,6 +353,8 @@
             conflictHierarchy = undefined;
         }
         await updateConflictCounts();
+        const count = await plugin.getUnpushedCommits();
+        if (plugin.cachedStatus === snapshot) unPushedCommits = count;
     }
 
     // Serialize updates so concurrent file saves cannot overwrite newer counts.
@@ -578,6 +584,11 @@
     </div>
 
     <div class="nav-files-container" style="position: relative;">
+        {#if status?.verifying}
+            <div class="setting-item-description" role="status">
+                Verifying files on disk… More changes may appear.
+            </div>
+        {/if}
         {#if status && status.conflicted.length > 0}
             <div
                 class="conflicts tree-item nav-folder"

@@ -1687,7 +1687,9 @@ async function asyncIteratorToArrayBuffer(
 // ASCII pkt-line length or "PACK"), so this check is unambiguous. Keyed on the
 // content rather than the `Content-Encoding` header because some platforms
 // transparently inflate the body while leaving the header in place.
-async function inflateIfGzipped(buffer: ArrayBuffer): Promise<ArrayBuffer> {
+export async function inflateIfGzipped(
+    buffer: ArrayBuffer
+): Promise<ArrayBuffer> {
     const bytes = new Uint8Array(buffer);
     if (bytes.length < 2 || bytes[0] !== 0x1f || bytes[1] !== 0x8b) {
         return buffer;

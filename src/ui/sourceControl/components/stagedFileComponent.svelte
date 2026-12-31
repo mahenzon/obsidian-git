@@ -65,8 +65,9 @@
     function unstage(event: MouseEvent) {
         event.stopPropagation();
 
+        const path = change.path;
         view.plugin.promiseQueue.addTask(() =>
-            view.plugin.gitActions.unstage(change.path, false)
+            view.plugin.gitActions.unstage(path, false)
         );
     }
 </script>

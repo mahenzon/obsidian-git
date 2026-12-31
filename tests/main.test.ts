@@ -21,6 +21,33 @@ function attachLifecycle(plugin: FakePlugin) {
     return plugin;
 }
 
+it("keeps a verified command result separate from the next cached preview", async () => {
+    const { plugin } = host();
+    const clean = {
+        changed: [],
+        staged: [],
+        all: [],
+        conflicted: [],
+        stagedOutsideVault: 0,
+        conflictedOutsideVault: 0,
+    };
+    const preview = { ...clean, verifying: true };
+    const status = vi
+        .fn<GitManager["status"]>()
+        .mockResolvedValueOnce(clean)
+        .mockResolvedValueOnce(preview);
+    plugin.gitManager.status = status;
+    plugin.gitManager.isMergeInProgress = vi.fn().mockResolvedValue(false);
+    plugin.gitManager.isRebaseInProgress = vi.fn().mockResolvedValue(false);
+    const [command, view] = await Promise.all([
+        plugin.updateCachedStatus(),
+        plugin.updateCachedStatus(true),
+    ]);
+    expect(command).toBe(clean);
+    expect(view).toBe(preview);
+    expect(status).toHaveBeenLastCalledWith({ allowPending: true });
+});
+
 function host() {
     const plugin = attachLifecycle(createFakePlugin());
     const checkRequirements = vi

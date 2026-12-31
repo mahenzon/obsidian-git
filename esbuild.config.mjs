@@ -1,3 +1,5 @@
+import { gzipSync } from "node:zlib";
+import { readFileSync, existsSync } from "node:fs";
 import esbuild from "esbuild";
 import esbuildSvelte from "esbuild-svelte";
 import process from "process";
@@ -11,11 +13,29 @@ if you want to view the source visit the plugins github repository (https://gith
 
 const prod = process.argv[2] === "production";
 
+const device = process.argv[3] === "device";
+const wasm = existsSync("wasm/engine.wasm");
+if (device && !wasm) throw Error("Build the libgit2 module first.");
+const worker = wasm
+    ? readFileSync("wasm/engine.js", "utf8") +
+      "\n" +
+      readFileSync("wasm/worker.js", "utf8")
+    : "";
+const compressed = wasm
+    ? gzipSync(readFileSync("wasm/engine.wasm"), { level: 9 }).toString(
+          "base64"
+      )
+    : "";
+
 const context = await esbuild.context({
+    define: {
+        GIT_WORKER_SOURCE: JSON.stringify(worker),
+        GIT_WORKER_BINARY: JSON.stringify(compressed),
+    },
     banner: {
         js: banner,
     },
-    entryPoints: ["src/main.ts"],
+    entryPoints: [device ? "experiments/mobile-sync/entry.mjs" : "src/main.ts"],
     bundle: true,
     external: [
         "obsidian",
@@ -65,7 +85,7 @@ const context = await esbuild.context({
         }),
     ],
     inject: ["polyfill_buffer.js"],
-    outfile: "main.js",
+    outfile: device ? "wasm/device.js" : "main.js",
 });
 
 if (prod) {
